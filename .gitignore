@@ -1,0 +1,41 @@
+# Personal learning plan and notes (kept local)
+PLAN.md
+NOTES.md
+
+# Secrets and local config
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+kubeconfig
+*.kubeconfig
+
+# Go build output
+/bin/
+/dist/
+*.exe
+*.test
+*.out
+coverage.txt
+coverage.html
+
+# Go workspace / vendor (remove the vendor line if you decide to commit it)
+go.work
+go.work.sum
+vendor/
+
+# Local data (SQLite store, logs, temp)
+*.db
+*.sqlite
+*.sqlite3
+*.log
+/data/
+/tmp/
+
+# Editors and OS
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db
