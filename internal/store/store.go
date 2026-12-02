@@ -14,6 +14,7 @@ package store
 
 import (
 	"fmt"
+	"sync"
 
 	"github.com/SardaKartik/miniorch/internal/api"
 )
@@ -29,6 +30,7 @@ import (
 // The field name starts with a lowercase letter, so it is private: only code
 // inside this package can touch it. Everyone else must use the methods below.
 type MemoryStore struct {
+	mu   sync.RWMutex       // the "pen": protects jobs
 	jobs map[string]api.Job // key = job name
 }
 
@@ -60,6 +62,11 @@ func NewMemoryStore() *MemoryStore {
 // there, and leaves the existing job untouched. On success it returns nil,
 // which in Go means "no error".
 func (s *MemoryStore) Create(job api.Job) error {
+	// Take the pen (write lock). defer puts it back when the function ends,
+	// no matter which return below is used.
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
 	// Look the name up first. exists is true if the key is in the map.
 	if _, exists := s.jobs[job.Name]; exists {
 		// Duplicate: refuse, and hand back an error that remembers the name.
@@ -75,6 +82,11 @@ func (s *MemoryStore) Create(job api.Job) error {
 // The second value is false when there is no such job. In that case the first
 // value is an empty Job and must be ignored. (This is Go's "comma ok" style.)
 func (s *MemoryStore) Get(name string) (api.Job, bool) {
+	// Read lock: many readers may look at once, but no writer can change the
+	// map while we look.
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
 	job, exists := s.jobs[name]
 	return job, exists
 }
@@ -84,6 +96,10 @@ func (s *MemoryStore) Get(name string) (api.Job, bool) {
 // Go maps have no fixed order, so the jobs can come back in a different order
 // each time. We will sort them by name later to make the output stable.
 func (s *MemoryStore) List() []api.Job {
+	// Read lock: we only look at the map, we do not change it.
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
 	// Make an empty slice (like a Python list). The 0 is its starting length and
 	// len(s.jobs) is the space reserved up front, so append does not keep
 	// growing it.
@@ -100,6 +116,10 @@ func (s *MemoryStore) List() []api.Job {
 // It returns false if there was no job with that name, and true if one was
 // removed.
 func (s *MemoryStore) Delete(name string) bool {
+	// Write lock: we change the map, so everyone else must wait.
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
 	// ! means "not": if the name is NOT on the board, there is nothing to do.
 	if _, exists := s.jobs[name]; !exists {
 		return false
