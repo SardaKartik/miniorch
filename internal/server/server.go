@@ -22,6 +22,8 @@ func New(s *store.MemoryStore) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", srv.healthz)
 	mux.HandleFunc("POST /jobs", srv.createJob)
+	mux.HandleFunc("GET /jobs", srv.listJobs)
+	mux.HandleFunc("GET /jobs/{name}", srv.getJob)
 	return mux
 }
 
@@ -60,6 +62,29 @@ func (s *server) createJob(w http.ResponseWriter, r *http.Request) {
 
 	// 5. Reply with the created job and status 201 (Created).
 	writeJSON(w, 201, job)
+}
+
+// listJobs replies with every job on the board.
+func (s *server) listJobs(w http.ResponseWriter, r *http.Request) {
+	jobs := s.store.List()
+	writeJSON(w, 200, jobs)
+}
+
+// getJob replies with one job, found by the name in the URL.
+// For GET /jobs/train-demo the name is "train-demo".
+func (s *server) getJob(w http.ResponseWriter, r *http.Request) {
+	// {name} in the route pattern is a placeholder; PathValue reads what the
+	// caller actually put there.
+	name := r.PathValue("name")
+
+	// Get returns TWO values: the job, and true/false for "was it found".
+	job, found := s.store.Get(name)
+	if !found {
+		writeError(w, 404, "job not found")
+		return
+	}
+
+	writeJSON(w, 200, job)
 }
 
 // writeJSON sends any value back as JSON with the given status code.
