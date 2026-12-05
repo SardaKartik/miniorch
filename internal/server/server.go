@@ -1,0 +1,75 @@
+// Package server is the "front desk" of MiniOrch. It receives HTTP requests,
+// checks them, and passes them to the store.
+package server
+
+import (
+	"encoding/json"
+	"net/http"
+
+	"github.com/SardaKartik/miniorch/internal/api"
+	"github.com/SardaKartik/miniorch/internal/store"
+)
+
+// server holds the notice board so every handler can reach it.
+type server struct {
+	store *store.MemoryStore
+}
+
+// New builds the routing table (the "directory") and returns it.
+func New(s *store.MemoryStore) http.Handler {
+	srv := &server{store: s}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", srv.healthz)
+	mux.HandleFunc("POST /jobs", srv.createJob)
+	return mux
+}
+
+// healthz answers "are you alive?". Load balancers and Kubernetes probes call
+// an endpoint like this. If we reply at all, the server is up.
+// w is where we write the reply, r is the request (unused here).
+func (s *server) healthz(w http.ResponseWriter, r *http.Request) {
+	w.Write([]byte("ok"))
+}
+
+// createJob receives a filled-in job form and pins it on the board.
+func (s *server) createJob(w http.ResponseWriter, r *http.Request) {
+	// 1. Read the JSON from the request body into an api.Job.
+	var job api.Job
+	err := json.NewDecoder(r.Body).Decode(&job)
+	if err != nil {
+		writeError(w, 400, "invalid JSON: "+err.Error())
+		return
+	}
+
+	// 2. Validate: refuse a form that is missing required boxes.
+	if job.Name == "" || job.Spec.Image == "" {
+		writeError(w, 400, "name and spec.image are required")
+		return
+	}
+
+	// 3. The user must not choose the status. The SYSTEM sets it.
+	job.Status = api.JobStatus{Phase: "Pending"}
+
+	// 4. Ask the store to pin it. A duplicate name is refused (409 Conflict).
+	err = s.store.Create(job)
+	if err != nil {
+		writeError(w, 409, err.Error())
+		return
+	}
+
+	// 5. Reply with the created job and status 201 (Created).
+	writeJSON(w, 201, job)
+}
+
+// writeJSON sends any value back as JSON with the given status code.
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json") // tell the caller it is JSON
+	w.WriteHeader(status)                              // the status code (201, 404, ...)
+	json.NewEncoder(w).Encode(v)                       // turn v into JSON and write it
+}
+
+// writeError sends {"error": "..."} with the given status code.
+func writeError(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]string{"error": msg})
+}

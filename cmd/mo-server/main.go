@@ -1,10 +1,13 @@
 // mo-server is the program you start. It is the "front desk" of MiniOrch:
-// it listens for HTTP requests and, later, passes them on to the store.
+// it listens for HTTP requests and passes them on to the store.
 package main
 
 import (
 	"log"
 	"net/http"
+
+	"github.com/SardaKartik/miniorch/internal/server"
+	"github.com/SardaKartik/miniorch/internal/store"
 )
 
 // addr is the address the server listens on. ":8000" means "port 8000 on this
@@ -12,19 +15,21 @@ import (
 // disagree with the port we really use.
 const addr = ":8000"
 
+// main is where the program starts (like `if __name__ == "__main__":` in Python).
+// It wires the pieces together: store -> server -> network.
 func main() {
-	// A "mux" is a router: it decides which function handles which URL.
-	mux := http.NewServeMux()
+	// 1. Build the notice board. It starts empty and lives in memory, so all
+	//    jobs are lost when the program stops.
+	s := store.NewMemoryStore()
 
-	// When someone sends GET /healthz, run this function.
-	// w is where we write our reply, r is the request we received.
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
-		w.Write([]byte("hello from MiniOrch"))
-	})
+	// 2. Build the front desk (the router) and give it the notice board.
+	//    The result is an http.Handler: "something that can answer requests".
+	handler := server.New(s)
 
 	log.Println("mo-server listening on", addr)
 
-	// Start listening. This blocks forever, serving requests. If it ever stops
-	// (for example the port is already in use), log.Fatal prints why and exits.
-	log.Fatal(http.ListenAndServe(addr, mux))
+	// 3. Open for business. ListenAndServe blocks forever, handing every
+	//    incoming request to handler. If it ever stops (for example the port is
+	//    already in use), log.Fatal prints the reason and exits.
+	log.Fatal(http.ListenAndServe(addr, handler))
 }
