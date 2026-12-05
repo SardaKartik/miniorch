@@ -24,6 +24,7 @@ func New(s *store.MemoryStore) http.Handler {
 	mux.HandleFunc("POST /jobs", srv.createJob)
 	mux.HandleFunc("GET /jobs", srv.listJobs)
 	mux.HandleFunc("GET /jobs/{name}", srv.getJob)
+	mux.HandleFunc("DELETE /jobs/{name}", srv.deleteJob)
 	return mux
 }
 
@@ -85,6 +86,26 @@ func (s *server) getJob(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, 200, job)
+}
+
+// deleteJob takes one job off the board, found by the name in the URL.
+// For DELETE /jobs/train-demo the name is "train-demo".
+func (s *server) deleteJob(w http.ResponseWriter, r *http.Request) {
+	// 1. Read the {name} placeholder from the URL.
+	name := r.PathValue("name")
+
+	// 2. Ask the store to remove it. Delete returns true if the job existed and
+	//    was removed, false if there was no such job.
+	deleted := s.store.Delete(name)
+	if !deleted {
+		// Nothing to delete: reply 404 Not Found.
+		writeError(w, 404, "job not found")
+		return
+	}
+
+	// 3. Success. 204 No Content means "done, and I have nothing to send back",
+	//    so we send only the status line and no JSON body.
+	w.WriteHeader(204)
 }
 
 // writeJSON sends any value back as JSON with the given status code.
