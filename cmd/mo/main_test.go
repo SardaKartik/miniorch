@@ -1,0 +1,253 @@
+// This file tests the mo command-line tool.
+//
+// Each test starts a REAL MiniOrch server (the same code mo-server runs) inside
+// the test, for a moment, then runs mo commands against it and checks:
+//
+//   - the exit code (0 = success, 1 = failure)
+//   - what mo printed on stdout (normal output)
+//   - what mo printed on stderr (error messages)
+//
+// It never touches your real server on port 8000 or your real jobs.
+//
+// Run with:
+//
+//	go test ./cmd/mo/
+package main
+
+import (
+	"bytes"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/SardaKartik/miniorch/internal/server"
+	"github.com/SardaKartik/miniorch/internal/store"
+)
+
+// validJob is a correct job form, the same as examples/job.json.
+const validJob = `{"name":"train-demo","spec":{"image":"pytorch","gpus":1,"priority":10}}`
+
+// newServer starts a throwaway MiniOrch server with an EMPTY board.
+// t.Cleanup makes Go shut it down automatically when the test ends.
+func newServer(t *testing.T) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(server.New(store.NewMemoryStore()))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// mo runs one mo command against the server at baseURL, as if you had typed
+// it, and returns the exit code plus everything it printed.
+//
+//	mo(srv.URL, "get", "jobs")   is like typing:   mo get jobs
+func mo(baseURL string, words ...string) (code int, stdout, stderr string) {
+	// Two "notepads" (buffers): one catches normal output, one catches errors.
+	var out, errOut bytes.Buffer
+
+	// os.Args always starts with the program name, so add "mo" in front.
+	args := append([]string{"mo"}, words...)
+
+	code = run(args, baseURL, &out, &errOut)
+	return code, out.String(), errOut.String()
+}
+
+// writeFile saves text into a temporary file and returns its path.
+// t.TempDir() is a private folder that Go deletes when the test ends.
+func writeFile(t *testing.T, content string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "job.json")
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatalf("could not write test file: %v", err)
+	}
+	return path
+}
+
+// expectCode fails the test if the exit code is not what we want.
+func expectCode(t *testing.T, got, want int, stderr string) {
+	t.Helper()
+	if got != want {
+		t.Fatalf("expected exit code %d, got %d (stderr: %q)", want, got, stderr)
+	}
+}
+
+// expectContains fails the test if text does not contain the wanted piece.
+func expectContains(t *testing.T, what, text, want string) {
+	t.Helper()
+	if !strings.Contains(text, want) {
+		t.Errorf("expected %s to contain %q, got %q", what, want, text)
+	}
+}
+
+// TestGetJobsEmpty: a new board has no jobs, so mo prints [].
+func TestGetJobsEmpty(t *testing.T) {
+	srv := newServer(t)
+
+	code, out, errOut := mo(srv.URL, "get", "jobs")
+
+	expectCode(t, code, 0, errOut)
+	if strings.TrimSpace(out) != "[]" {
+		t.Errorf("expected [], got %q", out)
+	}
+}
+
+// TestCreateThenGetJobs: a job we create shows up in the list.
+func TestCreateThenGetJobs(t *testing.T) {
+	srv := newServer(t)
+	file := writeFile(t, validJob)
+
+	code, out, errOut := mo(srv.URL, "create", "-f", file)
+	expectCode(t, code, 0, errOut)
+	expectContains(t, "create output", out, "job created")
+	expectContains(t, "create output", out, "train-demo")
+
+	code, out, errOut = mo(srv.URL, "get", "jobs")
+	expectCode(t, code, 0, errOut)
+	expectContains(t, "job list", out, "train-demo")
+}
+
+// TestCreateDuplicate: creating the same job twice fails the second time.
+func TestCreateDuplicate(t *testing.T) {
+	srv := newServer(t)
+	file := writeFile(t, validJob)
+
+	code, _, errOut := mo(srv.URL, "create", "-f", file)
+	expectCode(t, code, 0, errOut)
+
+	code, out, errOut := mo(srv.URL, "create", "-f", file)
+	expectCode(t, code, 1, errOut)
+	expectContains(t, "stderr", errOut, "already exists")
+	if out != "" {
+		t.Errorf("an error must not write to stdout, got %q", out)
+	}
+}
+
+// TestCreateMissingFile: pointing -f at a file that does not exist fails.
+func TestCreateMissingFile(t *testing.T) {
+	srv := newServer(t)
+
+	code, _, errOut := mo(srv.URL, "create", "-f", "this-file-does-not-exist.json")
+
+	expectCode(t, code, 1, "")
+	expectContains(t, "stderr", errOut, "cannot read file")
+}
+
+// TestCreateInvalidFile: a file the server rejects (missing name and image).
+func TestCreateInvalidFile(t *testing.T) {
+	srv := newServer(t)
+	file := writeFile(t, `{}`)
+
+	code, _, errOut := mo(srv.URL, "create", "-f", file)
+
+	expectCode(t, code, 1, "")
+	expectContains(t, "stderr", errOut, "invalid")
+	expectContains(t, "stderr", errOut, "name and spec.image are required")
+}
+
+// TestGetJob: an existing job is printed, a missing one is "not found".
+func TestGetJob(t *testing.T) {
+	srv := newServer(t)
+	mo(srv.URL, "create", "-f", writeFile(t, validJob))
+
+	// A job that exists.
+	code, out, errOut := mo(srv.URL, "get", "job", "train-demo")
+	expectCode(t, code, 0, errOut)
+	expectContains(t, "job output", out, "train-demo")
+	expectContains(t, "job output", out, "pytorch")
+
+	// A job that does not exist.
+	code, _, errOut = mo(srv.URL, "get", "job", "nope")
+	expectCode(t, code, 1, "")
+	expectContains(t, "stderr", errOut, `job "nope" not found`)
+}
+
+// TestDeleteJob: deleting works once, then the job is gone.
+// This is the test that would have caught the "expects 200, server sends 204" bug.
+func TestDeleteJob(t *testing.T) {
+	srv := newServer(t)
+	mo(srv.URL, "create", "-f", writeFile(t, validJob))
+
+	// First delete: succeeds.
+	code, out, errOut := mo(srv.URL, "delete", "job", "train-demo")
+	expectCode(t, code, 0, errOut)
+	expectContains(t, "delete output", out, `job "train-demo" deleted`)
+
+	// The job is really gone.
+	code, _, _ = mo(srv.URL, "get", "job", "train-demo")
+	expectCode(t, code, 1, "")
+
+	// Second delete: nothing left to delete.
+	code, _, errOut = mo(srv.URL, "delete", "job", "train-demo")
+	expectCode(t, code, 1, "")
+	expectContains(t, "stderr", errOut, `job "train-demo" not found`)
+}
+
+// TestJobNameWithSlash: a name containing "/" must be sent as ONE name, not
+// split into two URL parts. We expect a clean "not found" for that name.
+func TestJobNameWithSlash(t *testing.T) {
+	srv := newServer(t)
+
+	code, _, errOut := mo(srv.URL, "get", "job", "a/b")
+
+	expectCode(t, code, 1, "")
+	expectContains(t, "stderr", errOut, `job "a/b" not found`)
+}
+
+// TestUsage: wrong or incomplete commands print the usage and fail.
+func TestUsage(t *testing.T) {
+	srv := newServer(t)
+
+	// A table of cases: each is a list of words after "mo".
+	cases := [][]string{
+		{},                       // mo
+		{"get"},                  // mo get
+		{"get", "pizzas"},        // mo get pizzas
+		{"get", "jobs", "extra"}, // too many words
+		{"get", "job"},           // missing the name
+		{"create"},               // mo create
+		{"create", "-f"},         // missing the file
+		{"create", "job.json"},   // missing -f
+		{"delete"},               // mo delete
+		{"delete", "job"},        // missing the name
+		{"delete", "train-demo"}, // missing the word "job"
+		{"explode"},              // unknown command
+	}
+
+	for _, words := range cases {
+		// t.Run names each case after its words, so a failure says which one.
+		t.Run(strings.Join(words, "_"), func(t *testing.T) {
+			code, out, errOut := mo(srv.URL, words...)
+			expectCode(t, code, 1, errOut)
+			expectContains(t, "stderr", errOut, "usage:")
+			if out != "" {
+				t.Errorf("usage errors must not write to stdout, got %q", out)
+			}
+		})
+	}
+}
+
+// TestServerDown: if the server is not running, every command says so.
+func TestServerDown(t *testing.T) {
+	// Start a server just to get a real address, then shut it down. Nothing
+	// is listening there any more, so connecting fails straight away.
+	srv := httptest.NewServer(server.New(store.NewMemoryStore()))
+	url := srv.URL
+	srv.Close()
+
+	file := writeFile(t, validJob)
+	commands := [][]string{
+		{"get", "jobs"},
+		{"get", "job", "train-demo"},
+		{"create", "-f", file},
+		{"delete", "job", "train-demo"},
+	}
+
+	for _, words := range commands {
+		t.Run(strings.Join(words[:2], "_"), func(t *testing.T) {
+			code, _, errOut := mo(url, words...)
+			expectCode(t, code, 1, "")
+			expectContains(t, "stderr", errOut, "cannot reach server")
+		})
+	}
+}
