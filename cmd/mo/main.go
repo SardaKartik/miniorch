@@ -16,7 +16,10 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"text/tabwriter"
 	"time"
+
+	"github.com/SardaKartik/miniorch/internal/api"
 )
 
 // serverURL is where mo-server is listening.
@@ -110,7 +113,7 @@ func jobURL(baseURL, name string) string {
 	return baseURL + "/jobs/" + url.PathEscape(name)
 }
 
-// getJobs calls the server to list all jobs, and prints the raw reply.
+// getJobs calls the server to list all jobs, and prints them as a table.
 func getJobs(baseURL string, stdout, stderr io.Writer) int {
 	// Send GET /jobs. resp is the reply, err says whether sending failed
 	// (for example: the server is not running).
@@ -134,8 +137,19 @@ func getJobs(baseURL string, stdout, stderr io.Writer) int {
 		return fail(stderr, "error: unexpected reply from server:", resp.StatusCode, string(body))
 	}
 
-	// Success: print the body as text.
-	fmt.Fprintln(stdout, string(body))
+	// Turn the JSON text into a list of jobs we can pick fields from.
+	var jobs []api.Job
+	if err := json.Unmarshal(body, &jobs); err != nil {
+		return fail(stderr, "error: cannot understand the server's reply:", err)
+	}
+
+	// An empty board: say so, instead of printing a lonely header.
+	if len(jobs) == 0 {
+		fmt.Fprintln(stdout, "No jobs found.")
+		return 0
+	}
+
+	printJobs(stdout, jobs)
 	return 0
 }
 
@@ -260,4 +274,25 @@ func errorMessage(body []byte) string {
 		return string(body) // not the shape we expected: show it unchanged
 	}
 	return e.Error
+}
+
+// printJobs writes the jobs as an aligned table, one row per job.
+func printJobs(w io.Writer, jobs []api.Job) {
+	// tabwriter collects rows and, when flushed, pads each column so they
+	// line up. The arguments are:
+	//   w    where to write
+	//   0, 0 minimum column width and tab width (we do not need either)
+	//   3    padding: spaces between columns
+	//   ' '  the character used for padding
+	//   0    no special flags
+	tw := tabwriter.NewWriter(w, 0, 0, 3, ' ', 0)
+	// \t separates columns, \n ends the row.
+	fmt.Fprintln(tw, "NAME\tIMAGE\tGPUS\tPRIORITY\tPHASE")
+	for _, j := range jobs {
+		fmt.Fprintf(tw, "%s\t%s\t%d\t%d\t%s\n",
+			j.Name, j.Spec.Image, j.Spec.GPUs, j.Spec.Priority, j.Status.Phase)
+	}
+
+	// Nothing is written until Flush. Forgetting it prints an empty screen.
+	tw.Flush()
 }

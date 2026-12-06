@@ -80,19 +80,20 @@ func expectContains(t *testing.T, what, text, want string) {
 	}
 }
 
-// TestGetJobsEmpty: a new board has no jobs, so mo prints [].
+// TestGetJobsEmpty: a new board has no jobs, so mo says so instead of
+// printing a lonely table header.
 func TestGetJobsEmpty(t *testing.T) {
 	srv := newServer(t)
 
 	code, out, errOut := mo(srv.URL, "get", "jobs")
 
 	expectCode(t, code, 0, errOut)
-	if strings.TrimSpace(out) != "[]" {
-		t.Errorf("expected [], got %q", out)
+	if strings.TrimSpace(out) != "No jobs found." {
+		t.Errorf("expected %q, got %q", "No jobs found.", out)
 	}
 }
 
-// TestCreateThenGetJobs: a job we create shows up in the list.
+// TestCreateThenGetJobs: a job we create shows up in the table.
 func TestCreateThenGetJobs(t *testing.T) {
 	srv := newServer(t)
 	file := writeFile(t, validJob)
@@ -104,7 +105,62 @@ func TestCreateThenGetJobs(t *testing.T) {
 
 	code, out, errOut = mo(srv.URL, "get", "jobs")
 	expectCode(t, code, 0, errOut)
-	expectContains(t, "job list", out, "train-demo")
+	expectContains(t, "job table", out, "NAME") // the header row
+	expectContains(t, "job table", out, "train-demo")
+	expectContains(t, "job table", out, "Pending")
+}
+
+// TestGetJobsTableColumns: each job is one row, with the values in the right
+// columns: NAME IMAGE GPUS PRIORITY PHASE.
+func TestGetJobsTableColumns(t *testing.T) {
+	srv := newServer(t)
+	mo(srv.URL, "create", "-f", writeFile(t, validJob))
+
+	code, out, errOut := mo(srv.URL, "get", "jobs")
+	expectCode(t, code, 0, errOut)
+
+	// Split the output into lines: line 0 is the header, line 1 is our job.
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("expected 2 lines (header + 1 job), got %d:\n%s", len(lines), out)
+	}
+
+	// strings.Fields splits a line on runs of spaces, so the padding that
+	// tabwriter adds does not matter.
+	header := strings.Fields(lines[0])
+	row := strings.Fields(lines[1])
+	wantHeader := []string{"NAME", "IMAGE", "GPUS", "PRIORITY", "PHASE"}
+	wantRow := []string{"train-demo", "pytorch", "1", "10", "Pending"}
+
+	for i := range wantHeader {
+		if header[i] != wantHeader[i] {
+			t.Errorf("header column %d: expected %q, got %q", i, wantHeader[i], header[i])
+		}
+		if row[i] != wantRow[i] {
+			t.Errorf("row column %d: expected %q, got %q", i, wantRow[i], row[i])
+		}
+	}
+}
+
+// TestGetJobsSortedByName: the table lists jobs alphabetically, whatever
+// order they were created in.
+func TestGetJobsSortedByName(t *testing.T) {
+	srv := newServer(t)
+	mo(srv.URL, "create", "-f", writeFile(t, `{"name":"zeta","spec":{"image":"x"}}`))
+	mo(srv.URL, "create", "-f", writeFile(t, `{"name":"alpha","spec":{"image":"x"}}`))
+	mo(srv.URL, "create", "-f", writeFile(t, `{"name":"mid","spec":{"image":"x"}}`))
+
+	code, out, errOut := mo(srv.URL, "get", "jobs")
+	expectCode(t, code, 0, errOut)
+
+	// strings.Index returns the position of the text; a smaller number means
+	// it appears earlier in the output.
+	a := strings.Index(out, "alpha")
+	m := strings.Index(out, "mid")
+	z := strings.Index(out, "zeta")
+	if !(a < m && m < z) {
+		t.Errorf("expected alpha, mid, zeta in that order, got:\n%s", out)
+	}
 }
 
 // TestCreateDuplicate: creating the same job twice fails the second time.

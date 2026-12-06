@@ -14,6 +14,7 @@ package store
 
 import (
 	"fmt"
+	"sort"
 	"sync"
 
 	"github.com/SardaKartik/miniorch/internal/api"
@@ -93,8 +94,8 @@ func (s *MemoryStore) Get(name string) (api.Job, bool) {
 
 // List returns every job on the board.
 //
-// Go maps have no fixed order, so the jobs can come back in a different order
-// each time. We will sort them by name later to make the output stable.
+// Go maps have no fixed order, so we sort the jobs by name before returning
+// them. That keeps the output the same every time.
 func (s *MemoryStore) List() []api.Job {
 	// Read lock: we only look at the map, we do not change it.
 	s.mu.RLock()
@@ -109,6 +110,12 @@ func (s *MemoryStore) List() []api.Job {
 	for _, job := range s.jobs {
 		jobs = append(jobs, job)
 	}
+
+	// Go maps have no fixed order, so sort by name to keep the output stable.
+	sort.Slice(jobs, func(i, j int) bool {
+		return jobs[i].Name < jobs[j].Name
+	})
+
 	return jobs
 }
 
