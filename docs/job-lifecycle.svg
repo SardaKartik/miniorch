@@ -1,0 +1,276 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="940" height="1434" viewBox="0 0 940 1434" role="img" aria-labelledby="t d">
+<title id="t">MiniOrch: the life of one job</title>
+<desc id="d">Seven steps showing the board after each one: agents register, you create a job, the scheduler picks node-1, the agent runs it, node-1 goes silent, the controller marks it NotReady and returns the job to Pending, and the job runs again on node-2.</desc>
+<style>
+  :root {
+    --bg:#f5f7f6; --fg:#1b2420; --muted:#5a6762; --line:#c8d2cd; --card:#ffffff;
+    --accent:#0e7468; --accent-bg:#e3f1ee; --warm:#8a4b08; --warm-bg:#fbe9c9;
+    --bad:#a5321f; --bad-bg:#fbdcd5;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg:#111715; --fg:#e4ebe8; --muted:#9aa8a2; --line:#33403b; --card:#1a2321;
+      --accent:#4fd1be; --accent-bg:#16302c; --warm:#f2b862; --warm-bg:#3d2f12;
+      --bad:#ff9686; --bad-bg:#44211b;
+    }
+  }
+  .bg   { fill: var(--bg); }
+  text  { fill: var(--fg); font-family: "Segoe UI", system-ui, -apple-system, Arial, sans-serif; }
+  .title{ font-size: 22px; font-weight: 600; }
+  .sub  { font-size: 13px; fill: var(--muted); }
+  .h    { font-size: 14px; font-weight: 600; }
+  .s    { font-size: 12px; }
+  .d    { font-size: 13px; }
+  .w    { font-family: Consolas, "Cascadia Mono", "Courier New", monospace; font-size: 11px; fill: var(--muted); }
+  .lbl  { font-size: 11px; fill: var(--muted); paint-order: stroke; stroke: var(--bg); stroke-width: 7px; stroke-linejoin: round; }
+  .m    { font-family: Consolas, "Cascadia Mono", "Courier New", monospace; font-size: 11.5px; }
+  .mh   { font-family: Consolas, "Cascadia Mono", "Courier New", monospace; font-size: 10px; fill: var(--muted); letter-spacing: .06em; }
+  .bt   { font-size: 13px; font-weight: 600; fill: var(--accent); }
+  .num  { font-family: Consolas, monospace; font-size: 13px; font-weight: 600; }
+  .tagt { font-family: Consolas, monospace; font-size: 11px; fill: var(--accent); }
+  .box  { fill: var(--card); stroke: var(--fg); stroke-width: 1.4; }
+  .todo { stroke-dasharray: 5 4; }
+  .desk { fill: var(--accent-bg); stroke: var(--accent); stroke-width: 1.4; }
+  .board{ fill: var(--accent-bg); stroke: var(--accent); stroke-width: 1.4; }
+  .inner{ fill: var(--card); stroke: var(--line); stroke-width: 1; }
+  .flow { stroke: var(--muted); stroke-width: 1.6; fill: none; }
+  .tag  { fill: none; stroke: var(--accent); stroke-width: 1.2; }
+  .tagb { fill: var(--accent-bg); }
+  .circ { fill: var(--card); stroke: var(--fg); stroke-width: 1.4; }
+  .rail { stroke: var(--line); stroke-width: 1; }
+  .hl   { fill: var(--warm-bg); }   .hlt   { fill: var(--warm); font-weight: 600; }
+  .bad  { fill: var(--bad-bg); }    .badt  { fill: var(--bad);  font-weight: 600; }
+  .good { fill: var(--accent-bg); } .goodt { fill: var(--accent); font-weight: 600; }
+  .none { font-size: 12px; font-style: italic; fill: var(--muted); }
+  .cut  { stroke: var(--bad); stroke-width: 1; opacity: .5; }
+  .cutt { fill: var(--bad); font-size: 13px; font-weight: 600; }
+</style>
+<defs><marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M1 1 L9 5 L1 9 z" fill="#5a6762"/></marker></defs>
+<rect class="bg" width="940" height="1434"/>
+
+<text class="title" x="20" y="38">MiniOrch: the life of one job</text>
+<text class="sub" x="20" y="60">The board is redrawn after every step. Highlighted cells are the one thing that step changed.</text>
+<line class="rail" x1="40" y1="116" x2="40" y2="1250"/>
+<circle class="circ" cx="40" cy="116" r="15"/>
+<text class="num" x="40" y="121" text-anchor="middle">0</text>
+<text class="h" x="72" y="121">Agents start on node-1 and node-2</text>
+<rect class="tag" x="851" y="104" width="69" height="22" rx="11" stroke-dasharray="4 3"/>
+<text class="tagt" x="885.5" y="119" text-anchor="middle">Part B2</text>
+<text class="d" x="72" y="146">Each agent registers its machine (4 GPUs), then sends a heartbeat every few seconds.</text>
+<text class="d" x="72" y="163">That heartbeat is the only way anyone knows the machine is alive.</text>
+<rect class="inner" x="72" y="182" width="330" height="76" rx="4"/>
+<text class="mh" x="86" y="198">JOBS</text>
+<text class="mh" x="86" y="212">NAME</text>
+<text class="mh" x="190" y="212">PHASE</text>
+<text class="mh" x="286" y="212">NODE</text>
+<text class="none" x="86" y="232">no jobs yet</text>
+<rect class="inner" x="420" y="182" width="480" height="76" rx="4"/>
+<text class="mh" x="434" y="198">NODES</text>
+<text class="mh" x="434" y="212">NAME</text>
+<text class="mh" x="510" y="212">GPUS</text>
+<text class="mh" x="560" y="212">STATUS</text>
+<text class="mh" x="670" y="212">BEAT</text>
+<rect class="good" x="430" y="217" width="50" height="15" rx="3"/>
+<text class="m goodt" x="434" y="228">node-1</text>
+<rect class="good" x="506" y="217" width="15" height="15" rx="3"/>
+<text class="m goodt" x="510" y="228">4</text>
+<rect class="good" x="556" y="217" width="43" height="15" rx="3"/>
+<text class="m goodt" x="560" y="228">Ready</text>
+<rect class="good" x="666" y="217" width="50" height="15" rx="3"/>
+<text class="m goodt" x="670" y="228">2s ago</text>
+<rect class="good" x="430" y="233" width="50" height="15" rx="3"/>
+<text class="m goodt" x="434" y="244">node-2</text>
+<rect class="good" x="506" y="233" width="15" height="15" rx="3"/>
+<text class="m goodt" x="510" y="244">4</text>
+<rect class="good" x="556" y="233" width="43" height="15" rx="3"/>
+<text class="m goodt" x="560" y="244">Ready</text>
+<rect class="good" x="666" y="233" width="50" height="15" rx="3"/>
+<text class="m goodt" x="670" y="244">3s ago</text>
+<circle class="circ" cx="40" cy="296" r="15"/>
+<text class="num" x="40" y="301" text-anchor="middle">1</text>
+<text class="h" x="72" y="301">You</text>
+<rect class="tag tagb" x="802" y="284" width="118" height="22" rx="11"/>
+<text class="tagt" x="861.0" y="299" text-anchor="middle">Part A · built</text>
+<text class="d" x="72" y="326">Run  mo create -f job.json. The front desk checks the form, sets the phase to Pending and saves it.</text>
+<text class="d" x="72" y="343">You never choose the phase or the node.</text>
+<rect class="inner" x="72" y="362" width="330" height="76" rx="4"/>
+<text class="mh" x="86" y="378">JOBS</text>
+<text class="mh" x="86" y="392">NAME</text>
+<text class="mh" x="190" y="392">PHASE</text>
+<text class="mh" x="286" y="392">NODE</text>
+<rect class="hl" x="82" y="397" width="78" height="15" rx="3"/>
+<text class="m hlt" x="86" y="408">train-demo</text>
+<rect class="hl" x="186" y="397" width="57" height="15" rx="3"/>
+<text class="m hlt" x="190" y="408">Pending</text>
+<text class="m" x="286" y="408">—</text>
+<rect class="inner" x="420" y="362" width="480" height="76" rx="4"/>
+<text class="mh" x="434" y="378">NODES</text>
+<text class="mh" x="434" y="392">NAME</text>
+<text class="mh" x="510" y="392">GPUS</text>
+<text class="mh" x="560" y="392">STATUS</text>
+<text class="mh" x="670" y="392">BEAT</text>
+<text class="m" x="434" y="408">node-1</text>
+<text class="m" x="510" y="408">4</text>
+<text class="m" x="560" y="408">Ready</text>
+<text class="m" x="670" y="408">2s ago</text>
+<text class="m" x="434" y="424">node-2</text>
+<text class="m" x="510" y="424">4</text>
+<text class="m" x="560" y="424">Ready</text>
+<text class="m" x="670" y="424">3s ago</text>
+<circle class="circ" cx="40" cy="476" r="15"/>
+<text class="num" x="40" y="481" text-anchor="middle">2</text>
+<text class="h" x="72" y="481">Scheduler</text>
+<rect class="tag" x="851" y="464" width="69" height="22" rx="11" stroke-dasharray="4 3"/>
+<text class="tagt" x="885.5" y="479" text-anchor="middle">Part B3</text>
+<text class="d" x="72" y="506">Finds a job with no node. Both machines have free GPUs, so it picks node-1 and writes that name on the job.</text>
+<text class="d" x="72" y="523">It starts nothing. It only writes a note.</text>
+<rect class="inner" x="72" y="542" width="330" height="76" rx="4"/>
+<text class="mh" x="86" y="558">JOBS</text>
+<text class="mh" x="86" y="572">NAME</text>
+<text class="mh" x="190" y="572">PHASE</text>
+<text class="mh" x="286" y="572">NODE</text>
+<text class="m" x="86" y="588">train-demo</text>
+<text class="m" x="190" y="588">Pending</text>
+<rect class="hl" x="282" y="577" width="50" height="15" rx="3"/>
+<text class="m hlt" x="286" y="588">node-1</text>
+<rect class="inner" x="420" y="542" width="480" height="76" rx="4"/>
+<text class="mh" x="434" y="558">NODES</text>
+<text class="mh" x="434" y="572">NAME</text>
+<text class="mh" x="510" y="572">GPUS</text>
+<text class="mh" x="560" y="572">STATUS</text>
+<text class="mh" x="670" y="572">BEAT</text>
+<text class="m" x="434" y="588">node-1</text>
+<text class="m" x="510" y="588">4</text>
+<text class="m" x="560" y="588">Ready</text>
+<text class="m" x="670" y="588">2s ago</text>
+<text class="m" x="434" y="604">node-2</text>
+<text class="m" x="510" y="604">4</text>
+<text class="m" x="560" y="604">Ready</text>
+<text class="m" x="670" y="604">3s ago</text>
+<circle class="circ" cx="40" cy="656" r="15"/>
+<text class="num" x="40" y="661" text-anchor="middle">3</text>
+<text class="h" x="72" y="661">Agent on node-1</text>
+<rect class="tag" x="851" y="644" width="69" height="22" rx="11" stroke-dasharray="4 3"/>
+<text class="tagt" x="885.5" y="659" text-anchor="middle">Part B4</text>
+<text class="d" x="72" y="686">Sees a job with its own machine name on it, starts it, and writes Running.</text>
+<text class="d" x="72" y="703">This is the only worker that touches a real process.</text>
+<rect class="inner" x="72" y="722" width="330" height="76" rx="4"/>
+<text class="mh" x="86" y="738">JOBS</text>
+<text class="mh" x="86" y="752">NAME</text>
+<text class="mh" x="190" y="752">PHASE</text>
+<text class="mh" x="286" y="752">NODE</text>
+<text class="m" x="86" y="768">train-demo</text>
+<rect class="hl" x="186" y="757" width="57" height="15" rx="3"/>
+<text class="m hlt" x="190" y="768">Running</text>
+<text class="m" x="286" y="768">node-1</text>
+<rect class="inner" x="420" y="722" width="480" height="76" rx="4"/>
+<text class="mh" x="434" y="738">NODES</text>
+<text class="mh" x="434" y="752">NAME</text>
+<text class="mh" x="510" y="752">GPUS</text>
+<text class="mh" x="560" y="752">STATUS</text>
+<text class="mh" x="670" y="752">BEAT</text>
+<text class="m" x="434" y="768">node-1</text>
+<text class="m" x="510" y="768">4</text>
+<text class="m" x="560" y="768">Ready</text>
+<text class="m" x="670" y="768">2s ago</text>
+<text class="m" x="434" y="784">node-2</text>
+<text class="m" x="510" y="784">4</text>
+<text class="m" x="560" y="784">Ready</text>
+<text class="m" x="670" y="784">3s ago</text>
+<line class="cut" x1="20" y1="822" x2="250" y2="822"/>
+<text class="cutt" x="470" y="827" text-anchor="middle">Now node-1 loses power</text>
+<line class="cut" x1="690" y1="822" x2="920" y2="822"/>
+<circle class="circ" cx="40" cy="890" r="15"/>
+<text class="num" x="40" y="895" text-anchor="middle">4</text>
+<text class="h" x="72" y="895">Nobody says anything</text>
+<rect class="tag" x="851" y="878" width="69" height="22" rx="11" stroke-dasharray="4 3"/>
+<text class="tagt" x="885.5" y="893" text-anchor="middle">Part B5</text>
+<text class="d" x="72" y="920">A dead machine cannot report its own death. Its heartbeats just stop and the board shows an old timestamp.</text>
+<text class="d" x="72" y="937">Everything else still looks normal.</text>
+<rect class="inner" x="72" y="956" width="330" height="76" rx="4"/>
+<text class="mh" x="86" y="972">JOBS</text>
+<text class="mh" x="86" y="986">NAME</text>
+<text class="mh" x="190" y="986">PHASE</text>
+<text class="mh" x="286" y="986">NODE</text>
+<text class="m" x="86" y="1002">train-demo</text>
+<text class="m" x="190" y="1002">Running</text>
+<text class="m" x="286" y="1002">node-1</text>
+<rect class="inner" x="420" y="956" width="480" height="76" rx="4"/>
+<text class="mh" x="434" y="972">NODES</text>
+<text class="mh" x="434" y="986">NAME</text>
+<text class="mh" x="510" y="986">GPUS</text>
+<text class="mh" x="560" y="986">STATUS</text>
+<text class="mh" x="670" y="986">BEAT</text>
+<text class="m" x="434" y="1002">node-1</text>
+<text class="m" x="510" y="1002">4</text>
+<text class="m" x="560" y="1002">Ready</text>
+<rect class="bad" x="666" y="991" width="57" height="15" rx="3"/>
+<text class="m badt" x="670" y="1002">45s ago</text>
+<text class="m" x="434" y="1018">node-2</text>
+<text class="m" x="510" y="1018">4</text>
+<text class="m" x="560" y="1018">Ready</text>
+<text class="m" x="670" y="1018">1s ago</text>
+<circle class="circ" cx="40" cy="1070" r="15"/>
+<text class="num" x="40" y="1075" text-anchor="middle">5</text>
+<text class="h" x="72" y="1075">Controller</text>
+<rect class="tag" x="851" y="1058" width="69" height="22" rx="11" stroke-dasharray="4 3"/>
+<text class="tagt" x="885.5" y="1073" text-anchor="middle">Part B5</text>
+<text class="d" x="72" y="1100">Reads the board, sees a heartbeat that is too old, and marks node-1 NotReady.</text>
+<text class="d" x="72" y="1117">Then it puts the jobs that were on node-1 back to Pending with no node.</text>
+<rect class="inner" x="72" y="1136" width="330" height="76" rx="4"/>
+<text class="mh" x="86" y="1152">JOBS</text>
+<text class="mh" x="86" y="1166">NAME</text>
+<text class="mh" x="190" y="1166">PHASE</text>
+<text class="mh" x="286" y="1166">NODE</text>
+<text class="m" x="86" y="1182">train-demo</text>
+<rect class="bad" x="186" y="1171" width="57" height="15" rx="3"/>
+<text class="m badt" x="190" y="1182">Pending</text>
+<rect class="bad" x="282" y="1171" width="15" height="15" rx="3"/>
+<text class="m badt" x="286" y="1182">—</text>
+<rect class="inner" x="420" y="1136" width="480" height="76" rx="4"/>
+<text class="mh" x="434" y="1152">NODES</text>
+<text class="mh" x="434" y="1166">NAME</text>
+<text class="mh" x="510" y="1166">GPUS</text>
+<text class="mh" x="560" y="1166">STATUS</text>
+<text class="mh" x="670" y="1166">BEAT</text>
+<text class="m" x="434" y="1182">node-1</text>
+<text class="m" x="510" y="1182">4</text>
+<rect class="bad" x="556" y="1171" width="64" height="15" rx="3"/>
+<text class="m badt" x="560" y="1182">NotReady</text>
+<text class="m" x="670" y="1182">50s ago</text>
+<text class="m" x="434" y="1198">node-2</text>
+<text class="m" x="510" y="1198">4</text>
+<text class="m" x="560" y="1198">Ready</text>
+<text class="m" x="670" y="1198">2s ago</text>
+<circle class="circ" cx="40" cy="1250" r="15"/>
+<text class="num" x="40" y="1255" text-anchor="middle">6</text>
+<text class="h" x="72" y="1255">Scheduler, then the agent on node-2</text>
+<rect class="tag" x="816" y="1238" width="104" height="22" rx="11" stroke-dasharray="4 3"/>
+<text class="tagt" x="868.0" y="1253" text-anchor="middle">Part B3 + B4</text>
+<text class="d" x="72" y="1280">The same scheduler sees a Pending job again, skips the NotReady node and picks node-2. The agent on node-2 starts it.</text>
+<text class="d" x="72" y="1297">Nothing new was built for this: the loop simply ran again.</text>
+<rect class="inner" x="72" y="1316" width="330" height="76" rx="4"/>
+<text class="mh" x="86" y="1332">JOBS</text>
+<text class="mh" x="86" y="1346">NAME</text>
+<text class="mh" x="190" y="1346">PHASE</text>
+<text class="mh" x="286" y="1346">NODE</text>
+<text class="m" x="86" y="1362">train-demo</text>
+<rect class="good" x="186" y="1351" width="57" height="15" rx="3"/>
+<text class="m goodt" x="190" y="1362">Running</text>
+<rect class="good" x="282" y="1351" width="50" height="15" rx="3"/>
+<text class="m goodt" x="286" y="1362">node-2</text>
+<rect class="inner" x="420" y="1316" width="480" height="76" rx="4"/>
+<text class="mh" x="434" y="1332">NODES</text>
+<text class="mh" x="434" y="1346">NAME</text>
+<text class="mh" x="510" y="1346">GPUS</text>
+<text class="mh" x="560" y="1346">STATUS</text>
+<text class="mh" x="670" y="1346">BEAT</text>
+<text class="m" x="434" y="1362">node-1</text>
+<text class="m" x="510" y="1362">4</text>
+<text class="m" x="560" y="1362">NotReady</text>
+<text class="m" x="670" y="1362">55s ago</text>
+<text class="m" x="434" y="1378">node-2</text>
+<text class="m" x="510" y="1378">4</text>
+<text class="m" x="560" y="1378">Ready</text>
+<text class="m" x="670" y="1378">1s ago</text>
+</svg>
