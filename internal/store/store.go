@@ -1,15 +1,16 @@
 // Package store is the "notice board" of MiniOrch (the etcd of our system).
 //
-// It saves jobs and lets other parts of the program find them again.
-// For now everything is kept in memory, so the data is lost when the program
-// stops. Later we will save to a database, without changing the other packages.
+// It saves jobs and nodes (the machines that run jobs) and lets other parts of
+// the program find them again. For now everything is kept in memory, so the
+// data is lost when the program stops. Later we will save to a database,
+// without changing the other packages.
 //
-// The board supports four actions:
+// The board supports four actions for each kind of note:
 //
-//	Create  pin a new job on the board
-//	Get     find one job by name
-//	List    show every job
-//	Delete  take a job down
+//	Create  pin a new note on the board     (Create / CreateNode)
+//	Get     find one note by name           (Get / GetNode)
+//	List    show every note                 (List / ListNodes)
+//	Delete  take a note down                (Delete / DeleteNode)
 package store
 
 import (
@@ -20,19 +21,24 @@ import (
 	"github.com/SardaKartik/miniorch/internal/api"
 )
 
-// MemoryStore keeps jobs in memory, in a Go map.
+// MemoryStore keeps jobs and nodes in memory, in two Go maps.
 //
 // A map is like a Python dict: you look something up by its key.
-// Here the key is the job's name and the value is the whole Job.
+// Here the key is the name and the value is the whole object.
 //
-//	"train-demo" -> Job{...}
-//	"test-run"   -> Job{...}
+//	jobs:   "train-demo" -> Job{...}      nodes:  "node-1" -> Node{...}
+//	        "test-run"   -> Job{...}              "node-2" -> Node{...}
 //
-// The field name starts with a lowercase letter, so it is private: only code
-// inside this package can touch it. Everyone else must use the methods below.
+// Both maps share ONE lock (mu). That keeps things simple: one board, one pen.
+// Later, when the scheduler needs "all pending jobs AND all nodes" together,
+// it can ask this one place.
+//
+// The field names start with a lowercase letter, so they are private: only code
+// inside this package can touch them. Everyone else must use the methods below.
 type MemoryStore struct {
-	mu   sync.RWMutex       // the "pen": protects jobs
-	jobs map[string]api.Job // key = job name
+	mu    sync.RWMutex        // the "pen": protects jobs AND nodes
+	jobs  map[string]api.Job  // key = job name
+	nodes map[string]api.Node // key = node name
 }
 
 // JobAlreadyExistsError is returned when we try to create a job whose name is
@@ -51,10 +57,12 @@ func (e *JobAlreadyExistsError) Error() string {
 // NewMemoryStore creates an empty notice board, ready to use.
 //
 // Why make(...)? A map that was only declared is nil, and writing to a nil
-// map crashes the program. make() creates a real, empty map.
+// map crashes the program. make() creates a real, empty map. We need one for
+// the jobs and one for the nodes.
 func NewMemoryStore() *MemoryStore {
 	return &MemoryStore{
-		jobs: make(map[string]api.Job),
+		jobs:  make(map[string]api.Job),
+		nodes: make(map[string]api.Node),
 	}
 }
 
@@ -132,5 +140,95 @@ func (s *MemoryStore) Delete(name string) bool {
 		return false
 	}
 	delete(s.jobs, name) // built-in: removes the key from the map
+	return true
+}
+
+// ---------------------------------------------------------------------------
+// Nodes: the machines that run jobs.
+//
+// These four methods mirror the four job methods above (Create, Get, List,
+// Delete). Same pattern, different map.
+// ---------------------------------------------------------------------------
+
+// NodeAlreadyExistsError is returned when we try to register a node whose name
+// is already on the board. It remembers which name caused the problem.
+type NodeAlreadyExistsError struct {
+	Name string
+}
+
+// Error makes NodeAlreadyExistsError count as a Go "error" (same idea as
+// JobAlreadyExistsError above).
+func (e *NodeAlreadyExistsError) Error() string {
+	return fmt.Sprintf("node %q already exists", e.Name)
+}
+
+// CreateNode registers a new node on the board.
+// It returns a NodeAlreadyExistsError if a node with the same name is already
+// registered, and leaves the existing node untouched. On success it returns nil.
+func (s *MemoryStore) CreateNode(node api.Node) error {
+	// Write lock: we are adding to the map, so everyone else must wait.
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	// Duplicate name: refuse, and hand back an error that remembers the name.
+	if _, exists := s.nodes[node.Name]; exists {
+		return &NodeAlreadyExistsError{node.Name}
+	}
+
+	// New name: save the node under its name.
+	s.nodes[node.Name] = node
+	return nil
+}
+
+// GetNode finds one node by name.
+// The second value is false when there is no such node. In that case the first
+// value is an empty Node and must be ignored (Go's "comma ok" style).
+func (s *MemoryStore) GetNode(name string) (api.Node, bool) {
+	// Read lock: many readers may look at once, but no writer can change the
+	// map while we look. We only look, so we do not need the write lock.
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	node, exists := s.nodes[name]
+	return node, exists
+}
+
+// ListNodes returns every node on the board, sorted by name.
+func (s *MemoryStore) ListNodes() []api.Node {
+	// Read lock: we only look at the map, we do not change it.
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	// Make an empty slice with room for len(s.nodes) items. We use make (and
+	// not `var nodes []api.Node`) so that an empty board gives [] in JSON
+	// and not null.
+	nodes := make([]api.Node, 0, len(s.nodes))
+
+	// Loop over the map. _ ignores the key (the name), node is each value.
+	for _, node := range s.nodes {
+		nodes = append(nodes, node)
+	}
+
+	// Go maps have no fixed order, so sort by name to keep the output stable.
+	sort.Slice(nodes, func(i, j int) bool {
+		return nodes[i].Name < nodes[j].Name
+	})
+
+	return nodes
+}
+
+// DeleteNode removes a node from the board.
+// It returns false if there was no node with that name, and true if one was
+// removed.
+func (s *MemoryStore) DeleteNode(name string) bool {
+	// Write lock: we change the map, so everyone else must wait.
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	// ! means "not": if the name is NOT on the board, there is nothing to do.
+	if _, exists := s.nodes[name]; !exists {
+		return false
+	}
+	delete(s.nodes, name) // built-in: removes the key from the map
 	return true
 }

@@ -72,3 +72,23 @@ type JobStatus struct {
 	// so a brand new job doesn't show a meaningless "node": "".
 	Node string `json:"node,omitempty"`
 }
+
+// Node is one machine that can run jobs. In Kubernetes it is also called a
+// "node", and the agent program that runs on it is the "kubelet".
+//
+//	{"name": "node-1", "spec": {"gpus": 4}, "status": {"phase": "Ready"}}
+type Node struct {
+	Name   string     `json:"name"`
+	Spec   NodeSpec   `json:"spec"`
+	Status NodeStatus `json:"status"`
+}
+
+// NodeSpec is what the machine says about itself: how big it is.
+type NodeSpec struct {
+	GPUs int `json:"gpus"` // how many GPUs this machine has in total
+}
+
+// NodeStatus is what is true right now. The system writes it, never the user.
+type NodeStatus struct {
+	Phase string `json:"phase"` // "Ready" or "NotReady"
+}
