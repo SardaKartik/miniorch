@@ -25,6 +25,10 @@ func New(s *store.MemoryStore) http.Handler {
 	mux.HandleFunc("GET /jobs", srv.listJobs)
 	mux.HandleFunc("GET /jobs/{name}", srv.getJob)
 	mux.HandleFunc("DELETE /jobs/{name}", srv.deleteJob)
+	mux.HandleFunc("POST /nodes", srv.createNode)
+	mux.HandleFunc("GET /nodes", srv.listNodes)
+	mux.HandleFunc("GET /nodes/{name}", srv.getNode)
+	mux.HandleFunc("DELETE /nodes/{name}", srv.deleteNode)
 	return mux
 }
 
@@ -105,6 +109,87 @@ func (s *server) deleteJob(w http.ResponseWriter, r *http.Request) {
 
 	// 3. Success. 204 No Content means "done, and I have nothing to send back",
 	//    so we send only the status line and no JSON body.
+	w.WriteHeader(204)
+}
+
+// ---------------------------------------------------------------------------
+// Node routes: the machines that run jobs. Same pattern as the job routes.
+// ---------------------------------------------------------------------------
+
+// createNode registers a machine on the board.
+func (s *server) createNode(w http.ResponseWriter, r *http.Request) {
+	// 1. Read the JSON from the request body into an api.Node.
+	var node api.Node
+	err := json.NewDecoder(r.Body).Decode(&node)
+	if err != nil {
+		writeError(w, 400, "invalid JSON: "+err.Error())
+		return
+	}
+
+	// 2. Validate: refuse a form with a missing or nonsense value.
+	//    A node needs a name. A negative number of GPUs makes no sense, but 0 is
+	//    fine: a CPU-only machine is still a machine.
+	if node.Name == "" {
+		writeError(w, 400, "name is required")
+		return
+	}
+	if node.Spec.GPUs < 0 {
+		writeError(w, 400, "spec.gpus must not be negative")
+		return
+	}
+
+	// 3. The caller must not choose the status. The SYSTEM sets it.
+	node.Status = api.NodeStatus{Phase: "Ready"}
+
+	// 4. Ask the store to register it. A duplicate name is refused (409 Conflict).
+	err = s.store.CreateNode(node)
+	if err != nil {
+		writeError(w, 409, err.Error())
+		return
+	}
+
+	// 5. Reply with the created node and status 201 (Created).
+	writeJSON(w, 201, node)
+}
+
+// listNodes replies with every node on the board.
+func (s *server) listNodes(w http.ResponseWriter, r *http.Request) {
+	nodes := s.store.ListNodes()
+	writeJSON(w, 200, nodes)
+}
+
+// getNode replies with one node, found by the name in the URL.
+// For GET /nodes/node-1 the name is "node-1".
+func (s *server) getNode(w http.ResponseWriter, r *http.Request) {
+	// {name} in the route pattern is a placeholder; PathValue reads what the
+	// caller actually put there.
+	name := r.PathValue("name")
+
+	// GetNode returns TWO values: the node, and true/false for "was it found".
+	node, found := s.store.GetNode(name)
+	if !found {
+		writeError(w, 404, "node not found")
+		return
+	}
+
+	writeJSON(w, 200, node)
+}
+
+// deleteNode takes one node off the board, found by the name in the URL.
+func (s *server) deleteNode(w http.ResponseWriter, r *http.Request) {
+	// 1. Read the {name} placeholder from the URL.
+	name := r.PathValue("name")
+
+	// 2. Ask the store to remove it. DeleteNode returns true if the node existed
+	//    and was removed, false if there was no such node.
+	deleted := s.store.DeleteNode(name)
+	if !deleted {
+		// Nothing to delete: reply 404 Not Found, and STOP here.
+		writeError(w, 404, "node not found")
+		return
+	}
+
+	// 3. Success. 204 No Content means "done, and I have nothing to send back".
 	w.WriteHeader(204)
 }
 

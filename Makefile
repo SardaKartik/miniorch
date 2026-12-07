@@ -4,7 +4,7 @@
 # NOTE: the indented lines under each target MUST start with a TAB, not spaces.
 
 # .PHONY says "these are command names, not real files".
-.PHONY: all test test-v fmt fmt-check vet build check
+.PHONY: all test test-v fmt fmt-check vet build check smoke
 
 # `make` with no target runs the first one: the full check.
 all: check
@@ -36,3 +36,8 @@ build:
 
 # The one command to run before every commit: format list, vet, build, test.
 check: fmt-check vet build test
+
+# End-to-end check of a RUNNING server with real HTTP requests (the curl tests).
+# Start the server first in another terminal:  go run ./cmd/mo-server
+smoke:
+	powershell -NoProfile -ExecutionPolicy Bypass -File scripts/smoke.ps1
