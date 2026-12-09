@@ -5,12 +5,13 @@
 // data is lost when the program stops. Later we will save to a database,
 // without changing the other packages.
 //
-// The board supports four actions for each kind of note:
+// The board supports these actions for each kind of note:
 //
 //	Create  pin a new note on the board     (Create / CreateNode)
 //	Get     find one note by name           (Get / GetNode)
 //	List    show every note                 (List / ListNodes)
 //	Delete  take a note down                (Delete / DeleteNode)
+//	Update  change a note's status only     (UpdateJobStatus / UpdateNodeStatus)
 package store
 
 import (
@@ -127,6 +128,31 @@ func (s *MemoryStore) List() []api.Job {
 	return jobs
 }
 
+// UpdateJobStatus replaces the status of one job and leaves its spec alone.
+// It returns the updated job and true, or an empty job and false when there is
+// no job with that name.
+func (s *MemoryStore) UpdateJobStatus(name string, status api.JobStatus) (api.Job, bool) {
+	// Write lock: we change the map, so everyone else must wait. We hold it for
+	// the whole find-change-save, so no other update can slip in between and be
+	// lost.
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	// 1. Find the job. If it is not on the board, there is nothing to update.
+	job, exists := s.jobs[name]
+	if !exists {
+		return api.Job{}, false
+	}
+
+	// 2. Change ONLY the status. The spec (what the user asked for) stays as it
+	//    was. job is a copy, so this does not touch the map yet.
+	job.Status = status
+
+	// 3. Put the changed copy back under the same name.
+	s.jobs[name] = job
+	return job, true
+}
+
 // Delete removes a job from the board.
 // It returns false if there was no job with that name, and true if one was
 // removed.
@@ -146,8 +172,8 @@ func (s *MemoryStore) Delete(name string) bool {
 // ---------------------------------------------------------------------------
 // Nodes: the machines that run jobs.
 //
-// These four methods mirror the four job methods above (Create, Get, List,
-// Delete). Same pattern, different map.
+// These methods mirror the job methods above (Create, Get, List, Delete and
+// the status update). Same pattern, different map.
 // ---------------------------------------------------------------------------
 
 // NodeAlreadyExistsError is returned when we try to register a node whose name
@@ -215,6 +241,31 @@ func (s *MemoryStore) ListNodes() []api.Node {
 	})
 
 	return nodes
+}
+
+// UpdateNodeStatus replaces the status of one node and leaves its spec alone.
+// It returns the updated node and true, or an empty node and false when there is
+// no node with that name.
+//
+// It changes ONLY this node. It does not look at jobs: reacting to a node going
+// NotReady (moving its jobs elsewhere) is the controller's job, later.
+func (s *MemoryStore) UpdateNodeStatus(name string, status api.NodeStatus) (api.Node, bool) {
+	// Write lock for the whole find-change-save (same reason as UpdateJobStatus).
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	// 1. Find the node. If it is not on the board, there is nothing to update.
+	node, exists := s.nodes[name]
+	if !exists {
+		return api.Node{}, false
+	}
+
+	// 2. Change ONLY the status. The spec (the GPU count) stays as it was.
+	node.Status = status
+
+	// 3. Put the changed copy back under the same name.
+	s.nodes[name] = node
+	return node, true
 }
 
 // DeleteNode removes a node from the board.

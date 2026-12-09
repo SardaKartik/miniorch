@@ -98,6 +98,11 @@ $nodeNone  = New-BodyFile "node-none.json"  '{"spec":{"gpus":1}}'
 $broken    = New-BodyFile "broken.json"     '{oops'
 $job       = New-BodyFile "job.json"        '{"name":"smoke-job","spec":{"image":"pytorch","gpus":1,"priority":10}}'
 $empty     = New-BodyFile "empty.json"      '{}'
+$jobRun    = New-BodyFile "job-run.json"    '{"phase":"Running","node":"smoke-node-b"}'
+$jobTypo   = New-BodyFile "job-typo.json"   '{"phase":"Runing"}'
+$nodeDown  = New-BodyFile "node-down.json"  '{"phase":"NotReady"}'
+$nodeUp    = New-BodyFile "node-up.json"    '{"phase":"Ready"}'
+$nodeTypo  = New-BodyFile "node-typo.json"  '{"phase":"Dead"}'
 
 # Remove leftovers from an earlier run that was interrupted.
 foreach ($n in "smoke-node-a", "smoke-node-b", "smoke-node-cpu") { Send "DELETE" "/nodes/$n" $null | Out-Null }
@@ -158,6 +163,29 @@ Check "GET /jobs/smoke-node-b (a node is not a job) -> 404" (Send "GET" "/jobs/s
 Check "GET /nodes/smoke-job (a job is not a node) -> 404"   (Send "GET" "/nodes/smoke-job" $null) 404
 $jobList = Send "GET" "/jobs" $null
 Check "GET /jobs does not list nodes" $jobList 200 "" "smoke-node"
+
+# --- Status updates ----------------------------------------------------------
+# PUT /jobs/{name}/status and PUT /nodes/{name}/status change ONLY the status.
+Write-Host ""
+Write-Host "Status updates: jobs" -ForegroundColor Cyan
+Check "PUT /jobs/smoke-job/status (Running on a node) -> 200"  (Send "PUT" "/jobs/smoke-job/status" $jobRun) 200 '"phase":"Running"'
+Check "  the reply names the node and keeps the spec"           (Send "PUT" "/jobs/smoke-job/status" $jobRun) 200 '"image":"pytorch"'
+Check "GET /jobs/smoke-job shows the saved status"             (Send "GET" "/jobs/smoke-job" $null) 200 '"node":"smoke-node-b"'
+Check "PUT /jobs/smoke-job/status (typo in phase) -> 400"      (Send "PUT" "/jobs/smoke-job/status" $jobTypo) 400 "status.phase must be one of"
+Check "PUT /jobs/smoke-job/status (broken JSON) -> 400"        (Send "PUT" "/jobs/smoke-job/status" $broken) 400 "invalid JSON"
+Check "  a rejected update changed nothing (still Running)"    (Send "GET" "/jobs/smoke-job" $null) 200 '"phase":"Running"'
+Check "PUT /jobs/smoke-nope/status (missing job) -> 404"       (Send "PUT" "/jobs/smoke-nope/status" $jobRun) 404 "job not found"
+Check "GET /jobs/smoke-job/status (wrong method) -> 405"       (Send "GET" "/jobs/smoke-job/status" $null) 405
+
+Write-Host ""
+Write-Host "Status updates: nodes" -ForegroundColor Cyan
+Check "PUT /nodes/smoke-node-b/status (NotReady) -> 200"       (Send "PUT" "/nodes/smoke-node-b/status" $nodeDown) 200 '"phase":"NotReady"'
+Check "  the reply keeps the spec"                             (Send "GET" "/nodes/smoke-node-b" $null) 200 '"gpus":2'
+Check "PUT /nodes/smoke-node-b/status (unknown phase) -> 400"  (Send "PUT" "/nodes/smoke-node-b/status" $nodeTypo) 400 "status.phase must be one of"
+Check "PUT /nodes/smoke-node-b/status (broken JSON) -> 400"    (Send "PUT" "/nodes/smoke-node-b/status" $broken) 400 "invalid JSON"
+Check "PUT /nodes/smoke-nope/status (missing node) -> 404"     (Send "PUT" "/nodes/smoke-nope/status" $nodeUp) 404 "node not found"
+Check "a node going NotReady does not change its job"          (Send "GET" "/jobs/smoke-job" $null) 200 '"phase":"Running"'
+Check "PUT /nodes/smoke-node-b/status (back to Ready) -> 200"  (Send "PUT" "/nodes/smoke-node-b/status" $nodeUp) 200 '"phase":"Ready"'
 
 # --- Jobs: delete ------------------------------------------------------------
 Write-Host ""

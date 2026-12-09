@@ -414,3 +414,283 @@ func TestNodesAndJobsAreSeparate(t *testing.T) {
 	expectStatus(t, do(t, h, "GET", "/nodes/x", ""), 404) // a job is not a node
 	expectStatus(t, do(t, h, "GET", "/jobs/y", ""), 404)  // a node is not a job
 }
+
+// ---------------------------------------------------------------------------
+// Status updates: PUT /jobs/{name}/status and PUT /nodes/{name}/status.
+// ---------------------------------------------------------------------------
+
+// TestUpdateJobStatus: a valid update replies 200 with the updated job, changes
+// the status, and leaves the spec alone. A later GET sees the change.
+func TestUpdateJobStatus(t *testing.T) {
+	h := newTestServer()
+	do(t, h, "POST", "/jobs", validJob)
+
+	// The scheduler's kind of update: pick a node and move the job along.
+	rec := do(t, h, "PUT", "/jobs/train-demo/status", `{"phase":"Running","node":"node-1"}`)
+	expectStatus(t, rec, 200)
+
+	var got api.Job
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("reply is not valid JSON: %v", err)
+	}
+	if got.Status.Phase != "Running" || got.Status.Node != "node-1" {
+		t.Errorf("expected Running on node-1, got %+v", got.Status)
+	}
+	// The spec from validJob must be exactly as it was.
+	if got.Spec.Image != "pytorch" || got.Spec.GPUs != 1 || got.Spec.Priority != 10 {
+		t.Errorf("the spec must not change, got %+v", got.Spec)
+	}
+
+	// The change is really saved, not just echoed back.
+	var saved api.Job
+	json.Unmarshal(do(t, h, "GET", "/jobs/train-demo", "").Body.Bytes(), &saved)
+	if saved.Status.Phase != "Running" || saved.Status.Node != "node-1" {
+		t.Errorf("the saved job must show the update, got %+v", saved.Status)
+	}
+}
+
+// TestUpdateJobStatusEveryPhase: each allowed phase is accepted.
+func TestUpdateJobStatusEveryPhase(t *testing.T) {
+	h := newTestServer()
+	do(t, h, "POST", "/jobs", validJob)
+
+	for _, phase := range []string{"Pending", "Scheduled", "Running", "Succeeded", "Failed"} {
+		t.Run(phase, func(t *testing.T) {
+			rec := do(t, h, "PUT", "/jobs/train-demo/status", `{"phase":"`+phase+`"}`)
+			expectStatus(t, rec, 200)
+		})
+	}
+}
+
+// TestUpdateJobStatusNotFound: updating a job that is not on the board is a 404,
+// and it must not create the job.
+func TestUpdateJobStatusNotFound(t *testing.T) {
+	h := newTestServer()
+
+	rec := do(t, h, "PUT", "/jobs/nope/status", `{"phase":"Running"}`)
+	expectStatus(t, rec, 404)
+	if !strings.Contains(rec.Body.String(), "job not found") {
+		t.Errorf("expected 'job not found', got %s", rec.Body.String())
+	}
+
+	expectStatus(t, do(t, h, "GET", "/jobs/nope", ""), 404) // still not there
+}
+
+// TestUpdateJobStatusInvalid: bad requests get a 400 AND change nothing.
+func TestUpdateJobStatusInvalid(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+		want string // text the error message must contain
+	}{
+		{"broken JSON", `{oops`, "invalid JSON"},
+		{"empty body", ``, "invalid JSON"},
+		{"no phase", `{}`, "status.phase must be one of"},
+		{"empty phase", `{"phase":""}`, "status.phase must be one of"},
+		{"typo in phase", `{"phase":"Runing"}`, "status.phase must be one of"},
+		{"wrong case", `{"phase":"running"}`, "status.phase must be one of"},
+		{"a node phase", `{"phase":"Ready"}`, "status.phase must be one of"},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			h := newTestServer()
+			do(t, h, "POST", "/jobs", validJob)
+
+			rec := do(t, h, "PUT", "/jobs/train-demo/status", c.body)
+			expectStatus(t, rec, 400)
+			if !strings.Contains(rec.Body.String(), c.want) {
+				t.Errorf("expected the error to contain %q, got %s", c.want, rec.Body.String())
+			}
+
+			// The job must still be Pending: a rejected update changes nothing.
+			var job api.Job
+			json.Unmarshal(do(t, h, "GET", "/jobs/train-demo", "").Body.Bytes(), &job)
+			if job.Status.Phase != "Pending" {
+				t.Errorf("a rejected update must change nothing, job is now %q", job.Status.Phase)
+			}
+		})
+	}
+}
+
+// TestUpdateNodeStatus: a valid update replies 200 with the updated node, changes
+// the status, and leaves the spec alone. A later GET sees the change.
+func TestUpdateNodeStatus(t *testing.T) {
+	h := newTestServer()
+	do(t, h, "POST", "/nodes", validNode)
+
+	rec := do(t, h, "PUT", "/nodes/node-1/status", `{"phase":"NotReady"}`)
+	expectStatus(t, rec, 200)
+
+	var got api.Node
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("reply is not valid JSON: %v", err)
+	}
+	if got.Status.Phase != "NotReady" {
+		t.Errorf("expected NotReady, got %+v", got.Status)
+	}
+	if got.Spec.GPUs != 4 {
+		t.Errorf("the spec must not change, got %+v", got.Spec)
+	}
+
+	// The change is really saved.
+	var saved api.Node
+	json.Unmarshal(do(t, h, "GET", "/nodes/node-1", "").Body.Bytes(), &saved)
+	if saved.Status.Phase != "NotReady" {
+		t.Errorf("the saved node must show the update, got %+v", saved.Status)
+	}
+
+	// And it can come back: the agent reports Ready again.
+	expectStatus(t, do(t, h, "PUT", "/nodes/node-1/status", `{"phase":"Ready"}`), 200)
+}
+
+// TestUpdateNodeStatusNotFound: updating a node that is not on the board is a
+// 404, and it must not create the node.
+func TestUpdateNodeStatusNotFound(t *testing.T) {
+	h := newTestServer()
+
+	rec := do(t, h, "PUT", "/nodes/nope/status", `{"phase":"Ready"}`)
+	expectStatus(t, rec, 404)
+	if !strings.Contains(rec.Body.String(), "node not found") {
+		t.Errorf("expected 'node not found', got %s", rec.Body.String())
+	}
+
+	expectStatus(t, do(t, h, "GET", "/nodes/nope", ""), 404) // still not there
+}
+
+// TestUpdateNodeStatusInvalid: bad requests get a 400 AND change nothing.
+func TestUpdateNodeStatusInvalid(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+		want string
+	}{
+		{"broken JSON", `{oops`, "invalid JSON"},
+		{"empty body", ``, "invalid JSON"},
+		{"no phase", `{}`, "status.phase must be one of"},
+		{"empty phase", `{"phase":""}`, "status.phase must be one of"},
+		{"unknown phase", `{"phase":"Dead"}`, "status.phase must be one of"},
+		{"wrong case", `{"phase":"ready"}`, "status.phase must be one of"},
+		{"a job phase", `{"phase":"Running"}`, "status.phase must be one of"},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			h := newTestServer()
+			do(t, h, "POST", "/nodes", validNode)
+
+			rec := do(t, h, "PUT", "/nodes/node-1/status", c.body)
+			expectStatus(t, rec, 400)
+			if !strings.Contains(rec.Body.String(), c.want) {
+				t.Errorf("expected the error to contain %q, got %s", c.want, rec.Body.String())
+			}
+
+			// The node must still be Ready: a rejected update changes nothing.
+			var node api.Node
+			json.Unmarshal(do(t, h, "GET", "/nodes/node-1", "").Body.Bytes(), &node)
+			if node.Status.Phase != "Ready" {
+				t.Errorf("a rejected update must change nothing, node is now %q", node.Status.Phase)
+			}
+		})
+	}
+}
+
+// TestUpdateNodeStatusLeavesJobsAlone: a node going NotReady must not change its
+// jobs. Reacting to that is the controller's work, as a separate call.
+func TestUpdateNodeStatusLeavesJobsAlone(t *testing.T) {
+	h := newTestServer()
+	do(t, h, "POST", "/nodes", validNode)
+	do(t, h, "POST", "/jobs", validJob)
+	do(t, h, "PUT", "/jobs/train-demo/status", `{"phase":"Running","node":"node-1"}`)
+
+	expectStatus(t, do(t, h, "PUT", "/nodes/node-1/status", `{"phase":"NotReady"}`), 200)
+
+	var job api.Job
+	json.Unmarshal(do(t, h, "GET", "/jobs/train-demo", "").Body.Bytes(), &job)
+	if job.Status.Phase != "Running" || job.Status.Node != "node-1" {
+		t.Errorf("the job must be untouched, got %+v", job.Status)
+	}
+}
+
+// TestUpdateStatusRoutesAreSeparate: a job and a node with the same name are
+// different things. The job route must not change the node.
+func TestUpdateStatusRoutesAreSeparate(t *testing.T) {
+	h := newTestServer()
+	do(t, h, "POST", "/jobs", `{"name":"same","spec":{"image":"x"}}`)
+	do(t, h, "POST", "/nodes", `{"name":"same","spec":{"gpus":1}}`)
+
+	do(t, h, "PUT", "/jobs/same/status", `{"phase":"Failed"}`)
+
+	var node api.Node
+	json.Unmarshal(do(t, h, "GET", "/nodes/same", "").Body.Bytes(), &node)
+	if node.Status.Phase != "Ready" {
+		t.Errorf("updating a job must not change the node, got %q", node.Status.Phase)
+	}
+}
+
+// TestUpdateStatusSpecInBodyIsIgnored: the update route changes only the status.
+// A caller who sneaks a "spec" into the body must not be able to change it.
+func TestUpdateStatusSpecInBodyIsIgnored(t *testing.T) {
+	h := newTestServer()
+	do(t, h, "POST", "/jobs", validJob)
+
+	rec := do(t, h, "PUT", "/jobs/train-demo/status",
+		`{"phase":"Running","spec":{"image":"evil","gpus":99}}`)
+	expectStatus(t, rec, 200)
+
+	var job api.Job
+	json.Unmarshal(do(t, h, "GET", "/jobs/train-demo", "").Body.Bytes(), &job)
+	if job.Spec.Image != "pytorch" || job.Spec.GPUs != 1 {
+		t.Errorf("the spec must not change, got %+v", job.Spec)
+	}
+}
+
+// TestUpdateErrorRepliesWriteStatusOnce: every error path of the update handlers
+// must reply exactly once. A forgotten `return` after writeError would carry on
+// and write a second status (see headerCounter above for why a normal recorder
+// cannot see this).
+func TestUpdateErrorRepliesWriteStatusOnce(t *testing.T) {
+	cases := []struct {
+		name, path, body string
+		wantCode         int
+	}{
+		{"job missing", "/jobs/nope/status", `{"phase":"Running"}`, 404},
+		{"job bad JSON", "/jobs/train-demo/status", `{oops`, 400},
+		{"job bad phase", "/jobs/train-demo/status", `{"phase":"Runing"}`, 400},
+		{"node missing", "/nodes/nope/status", `{"phase":"Ready"}`, 404},
+		{"node bad JSON", "/nodes/node-1/status", `{oops`, 400},
+		{"node bad phase", "/nodes/node-1/status", `{"phase":"Dead"}`, 400},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			h := newTestServer()
+			do(t, h, "POST", "/jobs", validJob)
+			do(t, h, "POST", "/nodes", validNode)
+
+			rec := &headerCounter{ResponseRecorder: httptest.NewRecorder()}
+			h.ServeHTTP(rec, httptest.NewRequest("PUT", c.path, strings.NewReader(c.body)))
+
+			if rec.Code != c.wantCode {
+				t.Errorf("expected %d, got %d", c.wantCode, rec.Code)
+			}
+			if rec.calls != 1 {
+				t.Errorf("expected the status to be written once, got %d times", rec.calls)
+			}
+		})
+	}
+}
+
+// TestUpdateStatusRejectsOtherMethods: the status routes accept PUT only. A GET,
+// POST or DELETE to the same path must not reach the handler.
+func TestUpdateStatusRejectsOtherMethods(t *testing.T) {
+	h := newTestServer()
+	do(t, h, "POST", "/jobs", validJob)
+
+	for _, method := range []string{"GET", "POST", "DELETE"} {
+		t.Run(method, func(t *testing.T) {
+			rec := do(t, h, method, "/jobs/train-demo/status", `{"phase":"Running"}`)
+			expectStatus(t, rec, 405) // 405 Method Not Allowed, sent by the router
+		})
+	}
+}

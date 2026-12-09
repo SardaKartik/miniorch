@@ -29,8 +29,29 @@ func New(s *store.MemoryStore) http.Handler {
 	mux.HandleFunc("GET /nodes", srv.listNodes)
 	mux.HandleFunc("GET /nodes/{name}", srv.getNode)
 	mux.HandleFunc("DELETE /nodes/{name}", srv.deleteNode)
+	mux.HandleFunc("PUT /jobs/{name}/status", srv.updateJobStatus)
+	mux.HandleFunc("PUT /nodes/{name}/status", srv.updateNodeStatus)
 	return mux
 }
+
+// validJobPhases and validNodePhases are the only statuses the system accepts.
+// Without this check a typo like "Runing" would be saved, and nobody looking
+// for "Running" would ever find that job.
+//
+// A map of string to bool works as a set: a phase is allowed if it is a key.
+var (
+	validJobPhases = map[string]bool{
+		"Pending":   true, // waiting for a node
+		"Scheduled": true, // a node has been chosen
+		"Running":   true, // the node is running it
+		"Succeeded": true, // finished fine
+		"Failed":    true, // the job itself crashed
+	}
+	validNodePhases = map[string]bool{
+		"Ready":    true, // sending heartbeats, can take jobs
+		"NotReady": true, // went silent, must not get new jobs
+	}
+)
 
 // healthz answers "are you alive?". Load balancers and Kubernetes probes call
 // an endpoint like this. If we reply at all, the server is up.
@@ -112,9 +133,78 @@ func (s *server) deleteJob(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(204)
 }
 
+// updateJobStatus replaces the STATUS of one job (PUT /jobs/{name}/status).
+// The spec is never touched: the caller sends only a status, and the store
+// changes only the status. This is how the scheduler and the agent report
+// progress ("Scheduled on node-1", "Running", "Succeeded").
+func (s *server) updateJobStatus(w http.ResponseWriter, r *http.Request) {
+	// 1. Read the {name} placeholder from the URL.
+	name := r.PathValue("name")
+
+	// 2. Read the JSON body into an api.JobStatus.
+	var status api.JobStatus
+	err := json.NewDecoder(r.Body).Decode(&status)
+	if err != nil {
+		writeError(w, 400, "invalid JSON: "+err.Error())
+		return
+	}
+
+	// 3. Validate BEFORE touching the store, so a bad request changes nothing.
+	if !validJobPhases[status.Phase] {
+		writeError(w, 400, "status.phase must be one of Pending, Scheduled, Running, Succeeded, Failed")
+		return
+	}
+
+	// 4. Ask the store to change it. It returns the updated job and whether the
+	//    job was found.
+	job, found := s.store.UpdateJobStatus(name, status)
+	if !found {
+		writeError(w, 404, "job not found")
+		return
+	}
+
+	// 5. Reply with the job as it is saved now, so the caller sees the result.
+	writeJSON(w, 200, job)
+}
+
 // ---------------------------------------------------------------------------
 // Node routes: the machines that run jobs. Same pattern as the job routes.
 // ---------------------------------------------------------------------------
+
+// updateNodeStatus replaces the STATUS of one node (PUT /nodes/{name}/status).
+// The spec (the GPU count) is never touched. This is how an agent reports
+// "I am Ready", and how the controller marks a silent node "NotReady".
+//
+// It changes ONLY the node. Moving that node's jobs elsewhere is the
+// controller's job, as a separate call.
+func (s *server) updateNodeStatus(w http.ResponseWriter, r *http.Request) {
+	// 1. Read the {name} placeholder from the URL.
+	name := r.PathValue("name")
+
+	// 2. Read the JSON body into an api.NodeStatus.
+	var status api.NodeStatus
+	err := json.NewDecoder(r.Body).Decode(&status)
+	if err != nil {
+		writeError(w, 400, "invalid JSON: "+err.Error())
+		return
+	}
+
+	// 3. Validate BEFORE touching the store.
+	if !validNodePhases[status.Phase] {
+		writeError(w, 400, "status.phase must be one of Ready, NotReady")
+		return
+	}
+
+	// 4. Ask the store to change it.
+	node, found := s.store.UpdateNodeStatus(name, status)
+	if !found {
+		writeError(w, 404, "node not found")
+		return
+	}
+
+	// 5. Reply with the node as it is saved now.
+	writeJSON(w, 200, node)
+}
 
 // createNode registers a machine on the board.
 func (s *server) createNode(w http.ResponseWriter, r *http.Request) {

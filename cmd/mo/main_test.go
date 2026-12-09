@@ -250,6 +250,210 @@ func TestJobNameWithSlash(t *testing.T) {
 	expectContains(t, "stderr", errOut, `job "a/b" not found`)
 }
 
+// ---------------------------------------------------------------------------
+// Node commands: the same checks as for jobs, with node words and columns.
+// ---------------------------------------------------------------------------
+
+// validNode is a correct node form, the same as examples/node.json.
+const validNode = `{"name":"node-1","spec":{"gpus":4}}`
+
+// TestGetNodesEmpty: a new board has no nodes, so mo says so.
+func TestGetNodesEmpty(t *testing.T) {
+	srv := newServer(t)
+
+	code, out, errOut := mo(srv.URL, "get", "nodes")
+
+	expectCode(t, code, 0, errOut)
+	if strings.TrimSpace(out) != "No nodes found." {
+		t.Errorf("expected %q, got %q", "No nodes found.", out)
+	}
+}
+
+// TestCreateThenGetNodes: a node we create shows up in the table, and the
+// server (not the file) decides its status.
+func TestCreateThenGetNodes(t *testing.T) {
+	srv := newServer(t)
+	file := writeFile(t, validNode)
+
+	code, out, errOut := mo(srv.URL, "create", "node", "-f", file)
+	expectCode(t, code, 0, errOut)
+	expectContains(t, "create output", out, "node created")
+	expectContains(t, "create output", out, "node-1")
+
+	code, out, errOut = mo(srv.URL, "get", "nodes")
+	expectCode(t, code, 0, errOut)
+	expectContains(t, "node table", out, "NAME") // the header row
+	expectContains(t, "node table", out, "node-1")
+	expectContains(t, "node table", out, "Ready")
+}
+
+// TestGetNodesTableColumns: each node is one row, with the values in the right
+// columns: NAME GPUS STATUS.
+func TestGetNodesTableColumns(t *testing.T) {
+	srv := newServer(t)
+	mo(srv.URL, "create", "node", "-f", writeFile(t, validNode))
+
+	code, out, errOut := mo(srv.URL, "get", "nodes")
+	expectCode(t, code, 0, errOut)
+
+	// Line 0 is the header, line 1 is our node.
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("expected 2 lines (header + 1 node), got %d:\n%s", len(lines), out)
+	}
+
+	header := strings.Fields(lines[0])
+	row := strings.Fields(lines[1])
+	wantHeader := []string{"NAME", "GPUS", "STATUS"}
+	wantRow := []string{"node-1", "4", "Ready"}
+
+	if len(header) != len(wantHeader) || len(row) != len(wantRow) {
+		t.Fatalf("expected 3 columns, got header %v and row %v", header, row)
+	}
+	for i := range wantHeader {
+		if header[i] != wantHeader[i] {
+			t.Errorf("header column %d: expected %q, got %q", i, wantHeader[i], header[i])
+		}
+		if row[i] != wantRow[i] {
+			t.Errorf("row column %d: expected %q, got %q", i, wantRow[i], row[i])
+		}
+	}
+}
+
+// TestGetNodesSortedByName: the table lists nodes alphabetically, whatever
+// order they were created in.
+func TestGetNodesSortedByName(t *testing.T) {
+	srv := newServer(t)
+	mo(srv.URL, "create", "node", "-f", writeFile(t, `{"name":"zeta","spec":{"gpus":1}}`))
+	mo(srv.URL, "create", "node", "-f", writeFile(t, `{"name":"alpha","spec":{"gpus":1}}`))
+	mo(srv.URL, "create", "node", "-f", writeFile(t, `{"name":"mid","spec":{"gpus":1}}`))
+
+	code, out, errOut := mo(srv.URL, "get", "nodes")
+	expectCode(t, code, 0, errOut)
+
+	a := strings.Index(out, "alpha")
+	m := strings.Index(out, "mid")
+	z := strings.Index(out, "zeta")
+	if !(a < m && m < z) {
+		t.Errorf("expected alpha, mid, zeta in that order, got:\n%s", out)
+	}
+}
+
+// TestCreateNodeDuplicate: registering the same node twice fails the second time.
+func TestCreateNodeDuplicate(t *testing.T) {
+	srv := newServer(t)
+	file := writeFile(t, validNode)
+
+	code, _, errOut := mo(srv.URL, "create", "node", "-f", file)
+	expectCode(t, code, 0, errOut)
+
+	code, out, errOut := mo(srv.URL, "create", "node", "-f", file)
+	expectCode(t, code, 1, errOut)
+	expectContains(t, "stderr", errOut, "node already exists")
+	if out != "" {
+		t.Errorf("an error must not write to stdout, got %q", out)
+	}
+}
+
+// TestCreateNodeMissingFile: pointing -f at a file that does not exist fails.
+func TestCreateNodeMissingFile(t *testing.T) {
+	srv := newServer(t)
+
+	code, _, errOut := mo(srv.URL, "create", "node", "-f", "this-file-does-not-exist.json")
+
+	expectCode(t, code, 1, "")
+	expectContains(t, "stderr", errOut, "cannot read file")
+}
+
+// TestCreateNodeInvalid: files the server rejects (no name, negative GPUs).
+func TestCreateNodeInvalid(t *testing.T) {
+	srv := newServer(t)
+
+	cases := []struct {
+		name string // describes the case in a failure message
+		file string // the file contents
+		want string // the server's reason that mo must show
+	}{
+		{"no name", `{"spec":{"gpus":1}}`, "name is required"},
+		{"negative gpus", `{"name":"bad","spec":{"gpus":-1}}`, "must not be negative"},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			code, _, errOut := mo(srv.URL, "create", "node", "-f", writeFile(t, c.file))
+
+			expectCode(t, code, 1, "")
+			expectContains(t, "stderr", errOut, "the node file is invalid")
+			expectContains(t, "stderr", errOut, c.want)
+		})
+	}
+}
+
+// TestGetNode: an existing node is printed, a missing one is "not found".
+func TestGetNode(t *testing.T) {
+	srv := newServer(t)
+	mo(srv.URL, "create", "node", "-f", writeFile(t, validNode))
+
+	// A node that exists.
+	code, out, errOut := mo(srv.URL, "get", "node", "node-1")
+	expectCode(t, code, 0, errOut)
+	expectContains(t, "node output", out, "node-1")
+	expectContains(t, "node output", out, "Ready")
+
+	// A node that does not exist.
+	code, _, errOut = mo(srv.URL, "get", "node", "nope")
+	expectCode(t, code, 1, "")
+	expectContains(t, "stderr", errOut, `node "nope" not found`)
+}
+
+// TestDeleteNode: deleting works once, then the node is gone.
+func TestDeleteNode(t *testing.T) {
+	srv := newServer(t)
+	mo(srv.URL, "create", "node", "-f", writeFile(t, validNode))
+
+	// First delete: succeeds.
+	code, out, errOut := mo(srv.URL, "delete", "node", "node-1")
+	expectCode(t, code, 0, errOut)
+	expectContains(t, "delete output", out, `node "node-1" deleted`)
+
+	// The node is really gone.
+	code, _, _ = mo(srv.URL, "get", "node", "node-1")
+	expectCode(t, code, 1, "")
+
+	// Second delete: nothing left to delete.
+	code, _, errOut = mo(srv.URL, "delete", "node", "node-1")
+	expectCode(t, code, 1, "")
+	expectContains(t, "stderr", errOut, `node "node-1" not found`)
+}
+
+// TestNodeNameWithSlash: a name containing "/" must be sent as ONE name.
+func TestNodeNameWithSlash(t *testing.T) {
+	srv := newServer(t)
+
+	code, _, errOut := mo(srv.URL, "get", "node", "a/b")
+
+	expectCode(t, code, 1, "")
+	expectContains(t, "stderr", errOut, `node "a/b" not found`)
+}
+
+// TestJobsAndNodesStaySeparate: a node never appears in the job table, and a
+// job never appears in the node table.
+func TestJobsAndNodesStaySeparate(t *testing.T) {
+	srv := newServer(t)
+	mo(srv.URL, "create", "-f", writeFile(t, validJob))
+	mo(srv.URL, "create", "node", "-f", writeFile(t, validNode))
+
+	_, jobs, _ := mo(srv.URL, "get", "jobs")
+	if strings.Contains(jobs, "node-1") {
+		t.Errorf("the job table must not list nodes, got:\n%s", jobs)
+	}
+
+	_, nodes, _ := mo(srv.URL, "get", "nodes")
+	if strings.Contains(nodes, "train-demo") {
+		t.Errorf("the node table must not list jobs, got:\n%s", nodes)
+	}
+}
+
 // TestUsage: wrong or incomplete commands print the usage and fail.
 func TestUsage(t *testing.T) {
 	srv := newServer(t)
@@ -268,6 +472,16 @@ func TestUsage(t *testing.T) {
 		{"delete", "job"},        // missing the name
 		{"delete", "train-demo"}, // missing the word "job"
 		{"explode"},              // unknown command
+
+		// node commands
+		{"get", "nodes", "extra"},          // too many words
+		{"get", "node"},                    // missing the name
+		{"create", "node"},                 // missing -f and the file
+		{"create", "node", "-f"},           // missing the file
+		{"create", "node", "node.json"},    // missing -f
+		{"delete", "node"},                 // missing the name
+		{"delete", "node-1"},               // missing the word "node"
+		{"create", "node", "-f", "a", "b"}, // too many words
 	}
 
 	for _, words := range cases {
@@ -297,6 +511,10 @@ func TestServerDown(t *testing.T) {
 		{"get", "job", "train-demo"},
 		{"create", "-f", file},
 		{"delete", "job", "train-demo"},
+		{"get", "nodes"},
+		{"get", "node", "node-1"},
+		{"create", "node", "-f", file},
+		{"delete", "node", "node-1"},
 	}
 
 	for _, words := range commands {

@@ -225,3 +225,184 @@ func TestConcurrentNodeCreate(t *testing.T) {
 		t.Errorf("expected 2000 nodes, got %d", got)
 	}
 }
+
+// ---------------------------------------------------------------------------
+// Status updates: UpdateJobStatus and UpdateNodeStatus.
+// ---------------------------------------------------------------------------
+
+// TestUpdateJobStatus: the status changes, the spec does not, and the change is
+// really saved (a later Get sees it).
+func TestUpdateJobStatus(t *testing.T) {
+	s := NewMemoryStore()
+	spec := api.JobSpec{Image: "pytorch", GPUs: 2, Priority: 10}
+	s.Create(api.Job{Name: "train", Spec: spec, Status: api.JobStatus{Phase: "Pending"}})
+
+	// The scheduler's kind of update: give the job a node and a new phase.
+	want := api.JobStatus{Phase: "Running", Node: "node-1"}
+	got, found := s.UpdateJobStatus("train", want)
+
+	if !found {
+		t.Fatal("expected the job to be found")
+	}
+	if got.Status != want {
+		t.Errorf("returned status: expected %+v, got %+v", want, got.Status)
+	}
+	if got.Spec != spec {
+		t.Errorf("the spec must not change: expected %+v, got %+v", spec, got.Spec)
+	}
+
+	// The change must be saved, not just returned.
+	saved, _ := s.Get("train")
+	if saved.Status != want {
+		t.Errorf("saved status: expected %+v, got %+v", want, saved.Status)
+	}
+	if saved.Spec != spec {
+		t.Errorf("saved spec must not change: expected %+v, got %+v", spec, saved.Spec)
+	}
+}
+
+// TestUpdateJobStatusMissing: updating a job that is not on the board reports
+// "not found" and does NOT create it.
+func TestUpdateJobStatusMissing(t *testing.T) {
+	s := NewMemoryStore()
+
+	got, found := s.UpdateJobStatus("ghost", api.JobStatus{Phase: "Running"})
+
+	if found {
+		t.Error("expected found=false for a job that does not exist")
+	}
+	if got.Name != "" {
+		t.Errorf("expected an empty job, got %+v", got)
+	}
+	if _, exists := s.Get("ghost"); exists {
+		t.Error("a failed update must not create the job")
+	}
+}
+
+// TestUpdateJobStatusChangesOnlyThatJob: other jobs are left exactly as they were.
+func TestUpdateJobStatusChangesOnlyThatJob(t *testing.T) {
+	s := NewMemoryStore()
+	s.Create(api.Job{Name: "a", Status: api.JobStatus{Phase: "Pending"}})
+	s.Create(api.Job{Name: "b", Status: api.JobStatus{Phase: "Pending"}})
+
+	s.UpdateJobStatus("a", api.JobStatus{Phase: "Running", Node: "node-1"})
+
+	b, _ := s.Get("b")
+	if b.Status.Phase != "Pending" || b.Status.Node != "" {
+		t.Errorf("job b must be untouched, got %+v", b.Status)
+	}
+}
+
+// TestUpdateNodeStatus: the status changes, the spec does not, and the change is
+// really saved.
+func TestUpdateNodeStatus(t *testing.T) {
+	s := NewMemoryStore()
+	spec := api.NodeSpec{GPUs: 4}
+	s.CreateNode(api.Node{Name: "node-1", Spec: spec, Status: api.NodeStatus{Phase: "Ready"}})
+
+	want := api.NodeStatus{Phase: "NotReady"}
+	got, found := s.UpdateNodeStatus("node-1", want)
+
+	if !found {
+		t.Fatal("expected the node to be found")
+	}
+	if got.Status != want {
+		t.Errorf("returned status: expected %+v, got %+v", want, got.Status)
+	}
+	if got.Spec != spec {
+		t.Errorf("the spec must not change: expected %+v, got %+v", spec, got.Spec)
+	}
+
+	saved, _ := s.GetNode("node-1")
+	if saved.Status != want {
+		t.Errorf("saved status: expected %+v, got %+v", want, saved.Status)
+	}
+	if saved.Spec != spec {
+		t.Errorf("saved spec must not change: expected %+v, got %+v", spec, saved.Spec)
+	}
+}
+
+// TestUpdateNodeStatusMissing: updating a node that is not on the board reports
+// "not found" and does NOT create it.
+func TestUpdateNodeStatusMissing(t *testing.T) {
+	s := NewMemoryStore()
+
+	got, found := s.UpdateNodeStatus("ghost", api.NodeStatus{Phase: "NotReady"})
+
+	if found {
+		t.Error("expected found=false for a node that does not exist")
+	}
+	if got.Name != "" {
+		t.Errorf("expected an empty node, got %+v", got)
+	}
+	if _, exists := s.GetNode("ghost"); exists {
+		t.Error("a failed update must not create the node")
+	}
+}
+
+// TestUpdateNodeStatusLeavesJobsAlone: a node going NotReady must NOT change any
+// job. Reacting to it is the controller's work, not the store's.
+func TestUpdateNodeStatusLeavesJobsAlone(t *testing.T) {
+	s := NewMemoryStore()
+	s.CreateNode(api.Node{Name: "node-1", Status: api.NodeStatus{Phase: "Ready"}})
+	s.Create(api.Job{Name: "train", Status: api.JobStatus{Phase: "Running", Node: "node-1"}})
+
+	s.UpdateNodeStatus("node-1", api.NodeStatus{Phase: "NotReady"})
+
+	job, _ := s.Get("train")
+	if job.Status.Phase != "Running" || job.Status.Node != "node-1" {
+		t.Errorf("the job must be untouched, got %+v", job.Status)
+	}
+}
+
+// TestUpdateStatusKindsAreSeparate: a job and a node with the same name are two
+// different things; updating one must not change the other.
+func TestUpdateStatusKindsAreSeparate(t *testing.T) {
+	s := NewMemoryStore()
+	s.Create(api.Job{Name: "same-name", Status: api.JobStatus{Phase: "Pending"}})
+	s.CreateNode(api.Node{Name: "same-name", Status: api.NodeStatus{Phase: "Ready"}})
+
+	s.UpdateJobStatus("same-name", api.JobStatus{Phase: "Running"})
+
+	node, _ := s.GetNode("same-name")
+	if node.Status.Phase != "Ready" {
+		t.Errorf("updating a job must not change the node, got %+v", node.Status)
+	}
+}
+
+// TestConcurrentStatusUpdates: many goroutines updating and reading at the same
+// time. Without the lock, Go crashes with "concurrent map writes". It also
+// checks that no update is lost: every job ends with the last status written.
+func TestConcurrentStatusUpdates(t *testing.T) {
+	s := NewMemoryStore()
+	for g := range 20 {
+		s.Create(api.Job{Name: fmt.Sprintf("job-%d", g), Status: api.JobStatus{Phase: "Pending"}})
+		s.CreateNode(api.Node{Name: fmt.Sprintf("node-%d", g), Status: api.NodeStatus{Phase: "Ready"}})
+	}
+
+	var wg sync.WaitGroup
+	for g := range 20 {
+		wg.Add(1)
+		go func(g int) {
+			defer wg.Done()
+			for i := range 100 {
+				s.UpdateJobStatus(fmt.Sprintf("job-%d", g), api.JobStatus{Phase: fmt.Sprintf("step-%d", i)})
+				s.UpdateNodeStatus(fmt.Sprintf("node-%d", g), api.NodeStatus{Phase: fmt.Sprintf("step-%d", i)})
+				s.List() // readers running alongside the writers
+				s.ListNodes()
+			}
+		}(g)
+	}
+	wg.Wait()
+
+	for g := range 20 {
+		job, _ := s.Get(fmt.Sprintf("job-%d", g))
+		if job.Status.Phase != "step-99" {
+			t.Errorf("job-%d: expected the last update step-99, got %q", g, job.Status.Phase)
+		}
+		node, _ := s.GetNode(fmt.Sprintf("node-%d", g))
+		if node.Status.Phase != "step-99" {
+			t.Errorf("node-%d: expected the last update step-99, got %q", g, node.Status.Phase)
+		}
+	}
+}
