@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/SardaKartik/miniorch/internal/api"
 )
@@ -403,6 +404,189 @@ func TestConcurrentStatusUpdates(t *testing.T) {
 		node, _ := s.GetNode(fmt.Sprintf("node-%d", g))
 		if node.Status.Phase != "step-99" {
 			t.Errorf("node-%d: expected the last update step-99, got %q", g, node.Status.Phase)
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Heartbeat: the agent's "I'm alive" message, and the last-seen time it writes.
+// ---------------------------------------------------------------------------
+
+// at builds a fixed moment (18 Dec 2026, at the given hour and minute) to use as
+// "now" in the heartbeat tests, so no test has to wait for the real clock.
+func at(hour, minute int) time.Time {
+	return time.Date(2026, 12, 18, hour, minute, 0, 0, time.UTC)
+}
+
+// TestHeartbeat: the time is saved, the node is Ready, and the spec is unchanged.
+func TestHeartbeat(t *testing.T) {
+	s := NewMemoryStore()
+	spec := api.NodeSpec{GPUs: 4}
+	s.CreateNode(api.Node{Name: "node-1", Spec: spec, Status: api.NodeStatus{Phase: "Ready"}})
+
+	got, found := s.Heartbeat("node-1", at(10, 3))
+
+	if !found {
+		t.Fatal("expected the node to be found")
+	}
+	if !got.Status.LastHeartbeat.Equal(at(10, 3)) {
+		t.Errorf("returned last-seen: expected %v, got %v", at(10, 3), got.Status.LastHeartbeat)
+	}
+	if got.Status.Phase != "Ready" {
+		t.Errorf("expected Ready, got %q", got.Status.Phase)
+	}
+	if got.Spec != spec {
+		t.Errorf("the spec must not change: expected %+v, got %+v", spec, got.Spec)
+	}
+
+	// The change must be saved, not just returned.
+	saved, _ := s.GetNode("node-1")
+	if !saved.Status.LastHeartbeat.Equal(at(10, 3)) {
+		t.Errorf("saved last-seen: expected %v, got %v", at(10, 3), saved.Status.LastHeartbeat)
+	}
+}
+
+// TestHeartbeatMovesTimeForward: each heartbeat replaces the last one.
+func TestHeartbeatMovesTimeForward(t *testing.T) {
+	s := NewMemoryStore()
+	s.CreateNode(api.Node{Name: "node-1", Status: api.NodeStatus{Phase: "Ready"}})
+
+	s.Heartbeat("node-1", at(10, 0))
+	s.Heartbeat("node-1", at(10, 5))
+
+	saved, _ := s.GetNode("node-1")
+	if !saved.Status.LastHeartbeat.Equal(at(10, 5)) {
+		t.Errorf("expected the latest time 10:05, got %v", saved.Status.LastHeartbeat)
+	}
+}
+
+// TestHeartbeatHealsNotReadyNode: a node that was marked NotReady and then starts
+// heartbeating again becomes Ready on its own.
+func TestHeartbeatHealsNotReadyNode(t *testing.T) {
+	s := NewMemoryStore()
+	s.CreateNode(api.Node{Name: "node-1", Status: api.NodeStatus{Phase: "NotReady"}})
+
+	got, _ := s.Heartbeat("node-1", at(11, 0))
+
+	if got.Status.Phase != "Ready" {
+		t.Errorf("a heartbeat must mark the node Ready, got %q", got.Status.Phase)
+	}
+}
+
+// TestHeartbeatMissing: a heartbeat for a node that is not registered reports
+// "not found" and must NOT create the node.
+func TestHeartbeatMissing(t *testing.T) {
+	s := NewMemoryStore()
+
+	got, found := s.Heartbeat("ghost", at(10, 0))
+
+	if found {
+		t.Error("expected found=false for a node that does not exist")
+	}
+	if got.Name != "" {
+		t.Errorf("expected an empty node, got %+v", got)
+	}
+	if _, exists := s.GetNode("ghost"); exists {
+		t.Error("a heartbeat must not create the node")
+	}
+}
+
+// TestHeartbeatChangesOnlyThatNode: other nodes keep their own last-seen time.
+func TestHeartbeatChangesOnlyThatNode(t *testing.T) {
+	s := NewMemoryStore()
+	s.CreateNode(api.Node{Name: "a", Status: api.NodeStatus{Phase: "Ready"}})
+	s.CreateNode(api.Node{Name: "b", Status: api.NodeStatus{Phase: "Ready"}})
+
+	s.Heartbeat("a", at(10, 0))
+
+	b, _ := s.GetNode("b")
+	if !b.Status.LastHeartbeat.IsZero() {
+		t.Errorf("node b never sent a heartbeat, but has last-seen %v", b.Status.LastHeartbeat)
+	}
+}
+
+// TestUpdateNodeStatusKeepsLastSeen: this is the "evidence must survive" rule.
+// When the controller marks a silent node NotReady, the last-seen time stays.
+func TestUpdateNodeStatusKeepsLastSeen(t *testing.T) {
+	s := NewMemoryStore()
+	s.CreateNode(api.Node{Name: "node-1", Status: api.NodeStatus{Phase: "Ready"}})
+	s.Heartbeat("node-1", at(10, 3))
+
+	// The controller's update carries a phase only, with no time in it.
+	got, _ := s.UpdateNodeStatus("node-1", api.NodeStatus{Phase: "NotReady"})
+
+	if got.Status.Phase != "NotReady" {
+		t.Errorf("expected NotReady, got %q", got.Status.Phase)
+	}
+	if !got.Status.LastHeartbeat.Equal(at(10, 3)) {
+		t.Errorf("the last-seen time must survive, expected %v, got %v", at(10, 3), got.Status.LastHeartbeat)
+	}
+
+	saved, _ := s.GetNode("node-1")
+	if !saved.Status.LastHeartbeat.Equal(at(10, 3)) {
+		t.Errorf("the saved last-seen time must survive, got %v", saved.Status.LastHeartbeat)
+	}
+}
+
+// TestUpdateNodeStatusCannotFakeLastSeen: only Heartbeat may write the time. A
+// time sneaked into a status update is thrown away.
+func TestUpdateNodeStatusCannotFakeLastSeen(t *testing.T) {
+	s := NewMemoryStore()
+	s.CreateNode(api.Node{Name: "node-1", Status: api.NodeStatus{Phase: "Ready"}})
+	s.Heartbeat("node-1", at(10, 3))
+
+	// A cheat: claim the node was seen much later than it really was.
+	fake := api.NodeStatus{Phase: "Ready", LastHeartbeat: at(23, 59)}
+	got, _ := s.UpdateNodeStatus("node-1", fake)
+
+	if !got.Status.LastHeartbeat.Equal(at(10, 3)) {
+		t.Errorf("a faked time must be ignored, expected %v, got %v", at(10, 3), got.Status.LastHeartbeat)
+	}
+}
+
+// TestUpdateNodeStatusOnNeverSeenNode: a node that has never heartbeated keeps a
+// zero last-seen time after a status update (nothing is invented).
+func TestUpdateNodeStatusOnNeverSeenNode(t *testing.T) {
+	s := NewMemoryStore()
+	s.CreateNode(api.Node{Name: "node-1", Status: api.NodeStatus{Phase: "Ready"}})
+
+	got, _ := s.UpdateNodeStatus("node-1", api.NodeStatus{Phase: "NotReady", LastHeartbeat: at(9, 0)})
+
+	if !got.Status.LastHeartbeat.IsZero() {
+		t.Errorf("expected no last-seen time, got %v", got.Status.LastHeartbeat)
+	}
+}
+
+// TestConcurrentHeartbeats: many goroutines sending heartbeats and status
+// updates while others read. Without the lock Go crashes with "concurrent map
+// writes". It also checks the evidence rule holds under pressure: updates that
+// carry no time must never erase the time a heartbeat wrote.
+func TestConcurrentHeartbeats(t *testing.T) {
+	s := NewMemoryStore()
+	for g := range 20 {
+		s.CreateNode(api.Node{Name: fmt.Sprintf("node-%d", g), Status: api.NodeStatus{Phase: "Ready"}})
+		s.Heartbeat(fmt.Sprintf("node-%d", g), at(10, 0)) // every node starts with a known time
+	}
+
+	var wg sync.WaitGroup
+	for g := range 20 {
+		wg.Add(1)
+		go func(g int) {
+			defer wg.Done()
+			name := fmt.Sprintf("node-%d", g)
+			for range 100 {
+				s.Heartbeat(name, at(10, 30))
+				s.UpdateNodeStatus(name, api.NodeStatus{Phase: "NotReady"}) // carries no time
+				s.ListNodes()                                               // a reader alongside the writers
+			}
+		}(g)
+	}
+	wg.Wait()
+
+	for g := range 20 {
+		node, _ := s.GetNode(fmt.Sprintf("node-%d", g))
+		if node.Status.LastHeartbeat.IsZero() {
+			t.Errorf("node-%d: a status update erased the last-seen time", g)
 		}
 	}
 }

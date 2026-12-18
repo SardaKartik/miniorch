@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"sort"
 	"sync"
+	"time"
 
 	"github.com/SardaKartik/miniorch/internal/api"
 )
@@ -247,6 +248,11 @@ func (s *MemoryStore) ListNodes() []api.Node {
 // It returns the updated node and true, or an empty node and false when there is
 // no node with that name.
 //
+// It changes the phase (Ready / NotReady) but NEVER the last-seen time: only
+// Heartbeat may write that. So when the controller marks a silent node NotReady,
+// the "last seen 10:03" evidence is kept, and nobody can fake being alive by
+// putting a time into a status update.
+//
 // It changes ONLY this node. It does not look at jobs: reacting to a node going
 // NotReady (moving its jobs elsewhere) is the controller's job, later.
 func (s *MemoryStore) UpdateNodeStatus(name string, status api.NodeStatus) (api.Node, bool) {
@@ -260,8 +266,39 @@ func (s *MemoryStore) UpdateNodeStatus(name string, status api.NodeStatus) (api.
 		return api.Node{}, false
 	}
 
-	// 2. Change ONLY the status. The spec (the GPU count) stays as it was.
+	// 2. Keep the last-seen time we already have, whatever the caller sent.
+	//    Only Heartbeat may change it.
+	status.LastHeartbeat = node.Status.LastHeartbeat
+
+	// 3. Change ONLY the status. The spec (the GPU count) stays as it was.
 	node.Status = status
+
+	// 4. Put the changed copy back under the same name.
+	s.nodes[name] = node
+	return node, true
+}
+
+// Heartbeat records that a node just said "I'm alive": it sets the last-seen
+// time to now and marks the node Ready. It returns the updated node and true,
+// or an empty node and false when there is no node with that name.
+//
+// now is passed in (instead of calling time.Now() inside) so a test can say
+// "it is 10:00" and check the result without waiting.
+func (s *MemoryStore) Heartbeat(name string, now time.Time) (api.Node, bool) {
+	// Write lock for the whole find-change-save (same reason as UpdateNodeStatus).
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	// 1. Find the node. If it is not on the board, there is nothing to update.
+	node, exists := s.nodes[name]
+	if !exists {
+		return api.Node{}, false
+	}
+
+	// 2. Write the time, and mark it Ready: a node that is heartbeating is alive,
+	//    even if it had been marked NotReady before.
+	node.Status.LastHeartbeat = now
+	node.Status.Phase = "Ready"
 
 	// 3. Put the changed copy back under the same name.
 	s.nodes[name] = node

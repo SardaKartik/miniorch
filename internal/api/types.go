@@ -29,6 +29,8 @@
 // Comparing the two ("wanted 1 GPU, is it running yet?") is the control loop.
 package api
 
+import "time"
+
 // Job is one "note" on the notice board. This is the whole form
 //
 // A job has three boxes
@@ -91,4 +93,11 @@ type NodeSpec struct {
 // NodeStatus is what is true right now. The system writes it, never the user.
 type NodeStatus struct {
 	Phase string `json:"phase"` // "Ready" or "NotReady"
+	// LastHeartbeat is the last time the agent on this machine said "I'm alive".
+	// The server writes it (using the server's own clock), never the agent.
+	//
+	// "omitzero" means: if no heartbeat has arrived yet (the zero time), leave
+	// the field out of the JSON, so a new node does not show a meaningless
+	// "0001-01-01T00:00:00Z".
+	LastHeartbeat time.Time `json:"lastHeartbeat,omitzero"`
 }
