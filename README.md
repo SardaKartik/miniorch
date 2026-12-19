@@ -31,8 +31,8 @@ It aims to handle two kinds of workloads:
 | In-memory store: create, get, list, delete, update status | done |
 | HTTP API server with validation and correct status codes | done |
 | `mo` CLI: get, create, delete for jobs and nodes, table output | done |
-| Node last-seen time and store `Heartbeat` method | done (store only) |
-| Heartbeat route (`POST /nodes/{name}/heartbeat`) | next |
+| Node last-seen time, set at registration and by each heartbeat | done |
+| Heartbeat route (`POST /nodes/{name}/heartbeat`) | done |
 | Agent (registers a node, sends heartbeats) | next |
 | Scheduler, job running, controller | planned |
 | Persistent store, watch, job queue and priorities | planned |
@@ -101,11 +101,12 @@ any status you send when creating something is ignored.
 | `GET /jobs/{name}` | Get one job | 200, 404 |
 | `DELETE /jobs/{name}` | Delete a job | 204, 404 |
 | `PUT /jobs/{name}/status` | Replace a job's status (spec is untouched) | 200, 400, 404 |
-| `POST /nodes` | Register a node (status becomes `Ready`) | 201, 400, 409 |
+| `POST /nodes` | Register a node (status becomes `Ready`, last-seen time is stamped) | 201, 400, 409 |
 | `GET /nodes` | List nodes, sorted by name | 200 |
 | `GET /nodes/{name}` | Get one node | 200, 404 |
 | `DELETE /nodes/{name}` | Delete a node | 204, 404 |
 | `PUT /nodes/{name}/status` | Replace a node's phase (spec and last-seen time are untouched) | 200, 400, 404 |
+| `POST /nodes/{name}/heartbeat` | The agent's "I'm alive": the server stamps its own clock and marks the node `Ready` | 200, 404 |
 
 Allowed job phases: `Pending`, `Scheduled`, `Running`, `Succeeded`, `Failed`.
 Allowed node phases: `Ready`, `NotReady`. Anything else is rejected with 400 and changes
@@ -183,8 +184,8 @@ router and autoscaler.
 ### Core
 - [x] Declarative API: create, get, list, delete jobs and nodes (JSON forms)
 - [x] Status updates through the API, with allowed phases
-- [x] Node last-seen time in the store
-- [ ] Heartbeat route and a node agent that registers and sends heartbeats
+- [x] Node last-seen time, and a heartbeat route (the server's clock writes it)
+- [ ] A node agent that registers and sends heartbeats
 - [ ] Scheduler with GPU tracking (GPUs can be fake for testing)
 - [ ] Agent runs jobs and reports `Running` / `Succeeded` / `Failed`
 - [ ] Controller: silent node becomes `NotReady`, its jobs go back to `Pending`

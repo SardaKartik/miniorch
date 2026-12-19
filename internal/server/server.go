@@ -5,19 +5,36 @@ package server
 import (
 	"encoding/json"
 	"net/http"
+	"time"
 
 	"github.com/SardaKartik/miniorch/internal/api"
 	"github.com/SardaKartik/miniorch/internal/store"
 )
 
-// server holds the notice board so every handler can reach it.
+// server holds the notice board so every handler can reach it, and the clock
+// the server uses to stamp times.
 type server struct {
 	store *store.MemoryStore
+
+	// now tells the current time. In real use it is time.Now. A test can plug in
+	// a fake clock that always says, for example, "10:03", so the test can check
+	// the exact time without waiting.
+	now func() time.Time
 }
 
-// New builds the routing table (the "directory") and returns it.
+// New builds the routing table (the "directory") and returns it. It uses the
+// real clock.
 func New(s *store.MemoryStore) http.Handler {
-	srv := &server{store: s}
+	return NewWithClock(s, time.Now)
+}
+
+// NewWithClock is New with a clock you choose. Tests use it to freeze time.
+//
+// Why does the SERVER keep the clock, and not the agent? Every machine's clock
+// can differ a little. If each agent stamped its own time, a machine with a slow
+// clock would look dead. One clock, the server's, keeps all times comparable.
+func NewWithClock(s *store.MemoryStore, now func() time.Time) http.Handler {
+	srv := &server{store: s, now: now}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", srv.healthz)
@@ -31,6 +48,7 @@ func New(s *store.MemoryStore) http.Handler {
 	mux.HandleFunc("DELETE /nodes/{name}", srv.deleteNode)
 	mux.HandleFunc("PUT /jobs/{name}/status", srv.updateJobStatus)
 	mux.HandleFunc("PUT /nodes/{name}/status", srv.updateNodeStatus)
+	mux.HandleFunc("POST /nodes/{name}/heartbeat", srv.heartbeat)
 	return mux
 }
 
@@ -171,6 +189,26 @@ func (s *server) updateJobStatus(w http.ResponseWriter, r *http.Request) {
 // Node routes: the machines that run jobs. Same pattern as the job routes.
 // ---------------------------------------------------------------------------
 
+// heartbeat is the agent's "I'm alive" message (POST /nodes/{name}/heartbeat).
+//
+// The agent sends no body. The SERVER writes the time, from its own clock, and
+// marks the node Ready. The reply is the node as it is saved now.
+func (s *server) heartbeat(w http.ResponseWriter, r *http.Request) {
+	// 1. Read the {name} placeholder from the URL.
+	name := r.PathValue("name")
+
+	// 2. Ask the store to record the heartbeat at the current time.
+	node, found := s.store.Heartbeat(name, s.now())
+	if !found {
+		// A heartbeat for a node nobody registered: refuse, and do NOT create it.
+		writeError(w, 404, "node not found")
+		return
+	}
+
+	// 3. Reply with the node, so the agent can see the time that was saved.
+	writeJSON(w, 200, node)
+}
+
 // updateNodeStatus replaces the STATUS of one node (PUT /nodes/{name}/status).
 // The spec (the GPU count) is never touched. This is how an agent reports
 // "I am Ready", and how the controller marks a silent node "NotReady".
@@ -228,8 +266,12 @@ func (s *server) createNode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 3. The caller must not choose the status. The SYSTEM sets it.
-	node.Status = api.NodeStatus{Phase: "Ready"}
+	// 3. The caller must not choose the status. The SYSTEM sets it, and that
+	//    includes the last-seen time. We stamp the moment of registration, so a
+	//    new node starts with a real time. Otherwise a node that has just
+	//    registered would look the same as one that was never seen at all, and
+	//    the controller could not tell them apart.
+	node.Status = api.NodeStatus{Phase: "Ready", LastHeartbeat: s.now()}
 
 	// 4. Ask the store to register it. A duplicate name is refused (409 Conflict).
 	err = s.store.CreateNode(node)

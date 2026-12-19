@@ -187,6 +187,21 @@ Check "PUT /nodes/smoke-nope/status (missing node) -> 404"     (Send "PUT" "/nod
 Check "a node going NotReady does not change its job"          (Send "GET" "/jobs/smoke-job" $null) 200 '"phase":"Running"'
 Check "PUT /nodes/smoke-node-b/status (back to Ready) -> 200"  (Send "PUT" "/nodes/smoke-node-b/status" $nodeUp) 200 '"phase":"Ready"'
 
+# --- Heartbeat ---------------------------------------------------------------
+# POST /nodes/{name}/heartbeat is what the agent calls every few seconds. The
+# SERVER writes the last-seen time, from its own clock.
+Write-Host ""
+Write-Host "Heartbeat" -ForegroundColor Cyan
+Check "a node registered above already has a last-seen time"   (Send "GET" "/nodes/smoke-node-cpu" $null) 200 '"lastHeartbeat"'
+Check "POST /nodes/smoke-node-b/heartbeat -> 200, time saved"  (Send "POST" "/nodes/smoke-node-b/heartbeat" $null) 200 '"lastHeartbeat"'
+Check "GET /nodes/smoke-node-b shows the last-seen time"       (Send "GET" "/nodes/smoke-node-b" $null) 200 '"lastHeartbeat"'
+Check "mark smoke-node-b NotReady"                             (Send "PUT" "/nodes/smoke-node-b/status" $nodeDown) 200 '"phase":"NotReady"'
+Check "  marking NotReady keeps the last-seen time"            (Send "GET" "/nodes/smoke-node-b" $null) 200 '"lastHeartbeat"'
+Check "a heartbeat brings a NotReady node back to Ready"       (Send "POST" "/nodes/smoke-node-b/heartbeat" $null) 200 '"phase":"Ready"'
+Check "POST /nodes/smoke-nope/heartbeat (unknown node) -> 404" (Send "POST" "/nodes/smoke-nope/heartbeat" $null) 404 "node not found"
+Check "  it did not create the node"                          (Send "GET" "/nodes/smoke-nope" $null) 404
+Check "GET /nodes/smoke-node-b/heartbeat (wrong method) -> 405" (Send "GET" "/nodes/smoke-node-b/heartbeat" $null) 405
+
 # --- Jobs: delete ------------------------------------------------------------
 Write-Host ""
 Write-Host "Jobs: delete" -ForegroundColor Cyan

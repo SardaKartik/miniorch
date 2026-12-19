@@ -18,6 +18,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/SardaKartik/miniorch/internal/api"
 	"github.com/SardaKartik/miniorch/internal/store"
@@ -692,5 +693,236 @@ func TestUpdateStatusRejectsOtherMethods(t *testing.T) {
 			rec := do(t, h, method, "/jobs/train-demo/status", `{"phase":"Running"}`)
 			expectStatus(t, rec, 405) // 405 Method Not Allowed, sent by the router
 		})
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Heartbeat and the last-seen time.
+//
+// These tests use a FAKE CLOCK that only moves when the test says so, so we can
+// check exact times ("10:05") without waiting.
+// ---------------------------------------------------------------------------
+
+// moment builds a fixed time (18 Dec 2026, at the given hour and minute).
+func moment(hour, minute int) time.Time {
+	return time.Date(2026, 12, 18, hour, minute, 0, 0, time.UTC)
+}
+
+// fakeClock is a clock the test controls. set moves it; now is what the server
+// reads.
+type fakeClock struct{ current time.Time }
+
+func (c *fakeClock) now() time.Time  { return c.current }
+func (c *fakeClock) set(t time.Time) { c.current = t }
+func newClockServer(c *fakeClock) http.Handler {
+	return NewWithClock(store.NewMemoryStore(), c.now)
+}
+
+// getNodeBody fetches a node through the API and decodes it.
+func getNodeBody(t *testing.T, h http.Handler, name string) api.Node {
+	t.Helper()
+	rec := do(t, h, "GET", "/nodes/"+name, "")
+	expectStatus(t, rec, 200)
+	var node api.Node
+	if err := json.Unmarshal(rec.Body.Bytes(), &node); err != nil {
+		t.Fatalf("reply is not valid JSON: %v", err)
+	}
+	return node
+}
+
+// TestCreateNodeStampsRegistrationTime: a new node starts with a real last-seen
+// time (the moment it registered), not an empty one.
+func TestCreateNodeStampsRegistrationTime(t *testing.T) {
+	clock := &fakeClock{current: moment(10, 0)}
+	h := newClockServer(clock)
+
+	rec := do(t, h, "POST", "/nodes", validNode)
+	expectStatus(t, rec, 201)
+
+	var node api.Node
+	json.Unmarshal(rec.Body.Bytes(), &node)
+	if !node.Status.LastHeartbeat.Equal(moment(10, 0)) {
+		t.Errorf("expected last-seen 10:00 (registration), got %v", node.Status.LastHeartbeat)
+	}
+
+	// And it is saved, not just echoed back.
+	saved := getNodeBody(t, h, "node-1")
+	if !saved.Status.LastHeartbeat.Equal(moment(10, 0)) {
+		t.Errorf("saved last-seen: expected 10:00, got %v", saved.Status.LastHeartbeat)
+	}
+}
+
+// TestCreateNodeIgnoresUserLastSeen: the caller must not choose the last-seen
+// time either. Only the server's clock decides.
+func TestCreateNodeIgnoresUserLastSeen(t *testing.T) {
+	clock := &fakeClock{current: moment(10, 0)}
+	h := newClockServer(clock)
+
+	sneaky := `{"name":"a","spec":{"gpus":1},"status":{"phase":"Ready","lastHeartbeat":"2099-01-01T00:00:00Z"}}`
+	rec := do(t, h, "POST", "/nodes", sneaky)
+	expectStatus(t, rec, 201)
+
+	node := getNodeBody(t, h, "a")
+	if !node.Status.LastHeartbeat.Equal(moment(10, 0)) {
+		t.Errorf("the server let the caller pick the time: got %v", node.Status.LastHeartbeat)
+	}
+}
+
+// TestHeartbeat: a heartbeat saves the server's current time, and replies with
+// the node.
+func TestHeartbeat(t *testing.T) {
+	clock := &fakeClock{current: moment(10, 0)}
+	h := newClockServer(clock)
+	do(t, h, "POST", "/nodes", validNode) // registered at 10:00
+
+	clock.set(moment(10, 5)) // five minutes pass
+	rec := do(t, h, "POST", "/nodes/node-1/heartbeat", "")
+	expectStatus(t, rec, 200)
+
+	var got api.Node
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("reply is not valid JSON: %v", err)
+	}
+	if !got.Status.LastHeartbeat.Equal(moment(10, 5)) {
+		t.Errorf("expected last-seen 10:05, got %v", got.Status.LastHeartbeat)
+	}
+	if got.Status.Phase != "Ready" {
+		t.Errorf("expected Ready, got %q", got.Status.Phase)
+	}
+	if got.Spec.GPUs != 4 {
+		t.Errorf("the spec must not change, got %+v", got.Spec)
+	}
+
+	// The time is really saved.
+	saved := getNodeBody(t, h, "node-1")
+	if !saved.Status.LastHeartbeat.Equal(moment(10, 5)) {
+		t.Errorf("saved last-seen: expected 10:05, got %v", saved.Status.LastHeartbeat)
+	}
+}
+
+// TestHeartbeatKeepsMovingForward: each heartbeat replaces the last one.
+func TestHeartbeatKeepsMovingForward(t *testing.T) {
+	clock := &fakeClock{current: moment(10, 0)}
+	h := newClockServer(clock)
+	do(t, h, "POST", "/nodes", validNode)
+
+	for _, minute := range []int{1, 2, 3} {
+		clock.set(moment(10, minute))
+		expectStatus(t, do(t, h, "POST", "/nodes/node-1/heartbeat", ""), 200)
+	}
+
+	saved := getNodeBody(t, h, "node-1")
+	if !saved.Status.LastHeartbeat.Equal(moment(10, 3)) {
+		t.Errorf("expected the latest time 10:03, got %v", saved.Status.LastHeartbeat)
+	}
+}
+
+// TestHeartbeatIgnoresBody: the agent sends no time. If a caller sends one anyway,
+// the server's clock still wins.
+func TestHeartbeatIgnoresBody(t *testing.T) {
+	clock := &fakeClock{current: moment(10, 0)}
+	h := newClockServer(clock)
+	do(t, h, "POST", "/nodes", validNode)
+
+	clock.set(moment(10, 5))
+	rec := do(t, h, "POST", "/nodes/node-1/heartbeat",
+		`{"status":{"phase":"NotReady","lastHeartbeat":"2099-01-01T00:00:00Z"}}`)
+	expectStatus(t, rec, 200)
+
+	saved := getNodeBody(t, h, "node-1")
+	if !saved.Status.LastHeartbeat.Equal(moment(10, 5)) {
+		t.Errorf("the server clock must win, got %v", saved.Status.LastHeartbeat)
+	}
+	if saved.Status.Phase != "Ready" {
+		t.Errorf("a heartbeat marks the node Ready, got %q", saved.Status.Phase)
+	}
+}
+
+// TestHeartbeatHealsNotReadyNode: a node marked NotReady that starts
+// heartbeating again becomes Ready on its own.
+func TestHeartbeatHealsNotReadyNode(t *testing.T) {
+	clock := &fakeClock{current: moment(10, 0)}
+	h := newClockServer(clock)
+	do(t, h, "POST", "/nodes", validNode)
+	do(t, h, "PUT", "/nodes/node-1/status", `{"phase":"NotReady"}`)
+	if getNodeBody(t, h, "node-1").Status.Phase != "NotReady" {
+		t.Fatal("setup: the node should be NotReady")
+	}
+
+	clock.set(moment(10, 5))
+	expectStatus(t, do(t, h, "POST", "/nodes/node-1/heartbeat", ""), 200)
+
+	if got := getNodeBody(t, h, "node-1").Status.Phase; got != "Ready" {
+		t.Errorf("a heartbeat must mark the node Ready, got %q", got)
+	}
+}
+
+// TestHeartbeatNotFound: a heartbeat for a node that was never registered is a
+// 404, and it must NOT create the node.
+func TestHeartbeatNotFound(t *testing.T) {
+	h := newTestServer()
+
+	rec := do(t, h, "POST", "/nodes/ghost/heartbeat", "")
+	expectStatus(t, rec, 404)
+	if !strings.Contains(rec.Body.String(), "node not found") {
+		t.Errorf("expected 'node not found', got %s", rec.Body.String())
+	}
+
+	expectStatus(t, do(t, h, "GET", "/nodes/ghost", ""), 404) // still not there
+}
+
+// TestStatusUpdateKeepsLastSeen: over HTTP this time. When the controller marks
+// a node NotReady, the last-seen time stays. A time sneaked into the update is
+// ignored.
+func TestStatusUpdateKeepsLastSeen(t *testing.T) {
+	clock := &fakeClock{current: moment(10, 0)}
+	h := newClockServer(clock)
+	do(t, h, "POST", "/nodes", validNode)
+	clock.set(moment(10, 3))
+	do(t, h, "POST", "/nodes/node-1/heartbeat", "")
+
+	// The controller's update: a phase and no time.
+	expectStatus(t, do(t, h, "PUT", "/nodes/node-1/status", `{"phase":"NotReady"}`), 200)
+	node := getNodeBody(t, h, "node-1")
+	if node.Status.Phase != "NotReady" {
+		t.Errorf("expected NotReady, got %q", node.Status.Phase)
+	}
+	if !node.Status.LastHeartbeat.Equal(moment(10, 3)) {
+		t.Errorf("the last-seen time must survive, got %v", node.Status.LastHeartbeat)
+	}
+
+	// A cheat: try to fake being seen later.
+	do(t, h, "PUT", "/nodes/node-1/status", `{"phase":"Ready","lastHeartbeat":"2099-01-01T00:00:00Z"}`)
+	node = getNodeBody(t, h, "node-1")
+	if !node.Status.LastHeartbeat.Equal(moment(10, 3)) {
+		t.Errorf("a faked time must be ignored, got %v", node.Status.LastHeartbeat)
+	}
+}
+
+// TestHeartbeatRejectsOtherMethods: the heartbeat route accepts POST only.
+func TestHeartbeatRejectsOtherMethods(t *testing.T) {
+	h := newTestServer()
+	do(t, h, "POST", "/nodes", validNode)
+
+	for _, method := range []string{"GET", "PUT", "DELETE"} {
+		t.Run(method, func(t *testing.T) {
+			expectStatus(t, do(t, h, method, "/nodes/node-1/heartbeat", ""), 405)
+		})
+	}
+}
+
+// TestHeartbeatErrorWritesStatusOnce: the 404 path replies exactly once (a
+// forgotten `return` would write a second status; see headerCounter above).
+func TestHeartbeatErrorWritesStatusOnce(t *testing.T) {
+	h := newTestServer()
+	rec := &headerCounter{ResponseRecorder: httptest.NewRecorder()}
+
+	h.ServeHTTP(rec, httptest.NewRequest("POST", "/nodes/ghost/heartbeat", nil))
+
+	if rec.Code != 404 {
+		t.Errorf("expected 404, got %d", rec.Code)
+	}
+	if rec.calls != 1 {
+		t.Errorf("expected the status to be written once, got %d times", rec.calls)
 	}
 }
