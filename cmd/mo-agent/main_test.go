@@ -14,10 +14,12 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -156,7 +158,7 @@ func TestParseFlagsInvalid(t *testing.T) {
 func TestRunBadSettings(t *testing.T) {
 	var out, errOut bytes.Buffer
 
-	code := run([]string{"--gpus", "4"}, &out, &errOut) // no --name
+	code := run(stopped(), []string{"--gpus", "4"}, &out, &errOut) // no --name
 
 	if code != 1 {
 		t.Errorf("expected exit code 1, got %d", code)
@@ -173,7 +175,7 @@ func TestRunBadSettings(t *testing.T) {
 func TestRunHelp(t *testing.T) {
 	var out, errOut bytes.Buffer
 
-	code := run([]string{"--help"}, &out, &errOut)
+	code := run(stopped(), []string{"--help"}, &out, &errOut)
 
 	if code != 0 {
 		t.Errorf("expected exit code 0, got %d", code)
@@ -419,7 +421,7 @@ func TestRunRegistersAndSendsHeartbeat(t *testing.T) {
 	srv, board := startServer(t)
 	var out, errOut bytes.Buffer
 
-	code := run([]string{"--name", "node-1", "--gpus", "4", "--server", srv.URL}, &out, &errOut)
+	code := run(stopped(), []string{"--name", "node-1", "--gpus", "4", "--server", srv.URL}, &out, &errOut)
 
 	if code != 0 {
 		t.Fatalf("expected exit code 0, got %d (stderr: %q)", code, errOut.String())
@@ -440,10 +442,10 @@ func TestRunTwiceIsFine(t *testing.T) {
 	srv, board := startServer(t)
 	args := []string{"--name", "node-1", "--gpus", "4", "--server", srv.URL}
 	var out, errOut bytes.Buffer
-	run(args, &out, &errOut)
+	run(stopped(), args, &out, &errOut)
 
 	out.Reset()
-	code := run(args, &out, &errOut)
+	code := run(stopped(), args, &out, &errOut)
 
 	if code != 0 {
 		t.Fatalf("a restart must work, got exit code %d (stderr: %q)", code, errOut.String())
@@ -461,12 +463,250 @@ func TestRunTwiceIsFine(t *testing.T) {
 func TestRunServerDown(t *testing.T) {
 	var out, errOut bytes.Buffer
 
-	code := run([]string{"--name", "node-1", "--server", deadServerURL()}, &out, &errOut)
+	code := run(stopped(), []string{"--name", "node-1", "--server", deadServerURL()}, &out, &errOut)
 
 	if code != 1 {
 		t.Errorf("expected exit code 1, got %d", code)
 	}
 	if !strings.Contains(errOut.String(), "cannot reach server") {
 		t.Errorf("expected 'cannot reach server' on stderr, got %q", errOut.String())
+	}
+}
+
+// ---------------------------------------------------------------------------
+// The loop: sending a heartbeat every few seconds until told to stop.
+//
+// "Told to stop" is a context (the stop sign). In real use Ctrl+C raises it. In
+// a test we raise it ourselves, by calling cancel().
+// ---------------------------------------------------------------------------
+
+// stopped returns a stop sign that is ALREADY raised. Passing it to run makes the
+// agent register, send its first heartbeat, and then leave the loop at once,
+// instead of running until Ctrl+C.
+func stopped() context.Context {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	return ctx
+}
+
+// startCountingServer is a real server that also counts how many heartbeats it
+// receives. The counter is atomic because the server handles requests on its own
+// goroutines while the test reads it.
+func startCountingServer(t *testing.T) (*httptest.Server, *atomic.Int64) {
+	t.Helper()
+	var beats atomic.Int64
+	real := server.New(store.NewMemoryStore())
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "POST" && strings.HasSuffix(r.URL.Path, "/heartbeat") {
+			beats.Add(1)
+		}
+		real.ServeHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	return srv, &beats
+}
+
+// runLoopFor starts heartbeatLoop in the background, lets it run for the given
+// time, then raises the stop sign. It returns what the loop printed, and whether
+// the loop actually returned (it must, once told to stop).
+func runLoopFor(t *testing.T, cfg config, howLong time.Duration) (out, errOut string, returned bool) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	var outBuf, errBuf bytes.Buffer
+	done := make(chan struct{}) // closed when the loop returns
+
+	go func() {
+		heartbeatLoop(ctx, cfg, &outBuf, &errBuf)
+		close(done)
+	}()
+
+	time.Sleep(howLong)
+	cancel() // raise the stop sign
+
+	select {
+	case <-done:
+		// Reading the buffers is safe now: the loop has finished writing.
+		return outBuf.String(), errBuf.String(), true
+	case <-time.After(2 * time.Second):
+		return "", "", false
+	}
+}
+
+// TestHeartbeatLoopSendsRepeatedly: with a short interval, many heartbeats are
+// sent, one after another.
+func TestHeartbeatLoopSendsRepeatedly(t *testing.T) {
+	srv, beats := startCountingServer(t)
+	cfg := testConfig(srv.URL)
+	cfg.interval = 20 * time.Millisecond
+	register(cfg, &bytes.Buffer{})
+
+	out, _, returned := runLoopFor(t, cfg, 300*time.Millisecond)
+
+	if !returned {
+		t.Fatal("the loop did not stop after it was told to")
+	}
+	// About 15 are expected. We only demand 3, so a slow computer does not make
+	// the test flaky.
+	if got := beats.Load(); got < 3 {
+		t.Errorf("expected at least 3 heartbeats, got %d", got)
+	}
+	if !strings.Contains(out, "heartbeat sent") {
+		t.Errorf("expected 'heartbeat sent' messages, got %q", out)
+	}
+}
+
+// TestHeartbeatLoopMovesLastSeenForward: the node's last-seen time on the board
+// really does keep moving while the loop runs.
+func TestHeartbeatLoopMovesLastSeenForward(t *testing.T) {
+	srv, board := startServer(t)
+	cfg := testConfig(srv.URL)
+	cfg.interval = 20 * time.Millisecond
+	register(cfg, &bytes.Buffer{})
+	before, _ := board.GetNode("node-1")
+
+	_, _, returned := runLoopFor(t, cfg, 200*time.Millisecond)
+
+	if !returned {
+		t.Fatal("the loop did not stop after it was told to")
+	}
+	after, _ := board.GetNode("node-1")
+	if !after.Status.LastHeartbeat.After(before.Status.LastHeartbeat) {
+		t.Errorf("last-seen did not move: before %v, after %v",
+			before.Status.LastHeartbeat, after.Status.LastHeartbeat)
+	}
+}
+
+// TestHeartbeatLoopStopsWhenToldTo: even with a LONG interval, raising the stop
+// sign ends the loop straight away. (A loop that only checked the stop sign once
+// per interval would take a minute to notice Ctrl+C.)
+func TestHeartbeatLoopStopsWhenToldTo(t *testing.T) {
+	srv, _ := startServer(t)
+	cfg := testConfig(srv.URL)
+	cfg.interval = time.Hour
+
+	start := time.Now()
+	_, _, returned := runLoopFor(t, cfg, 50*time.Millisecond)
+
+	if !returned {
+		t.Fatal("the loop did not stop after it was told to")
+	}
+	if took := time.Since(start); took > time.Second {
+		t.Errorf("stopping took %s, it should be nearly instant", took)
+	}
+}
+
+// TestHeartbeatLoopSurvivesServerDown: a server that is not there must not stop
+// the agent. It prints a warning at each tick and keeps going.
+func TestHeartbeatLoopSurvivesServerDown(t *testing.T) {
+	cfg := testConfig(deadServerURL())
+	cfg.interval = 20 * time.Millisecond
+
+	_, errOut, returned := runLoopFor(t, cfg, 200*time.Millisecond)
+
+	if !returned {
+		t.Fatal("the loop did not stop after it was told to")
+	}
+	// Several warnings mean the loop kept trying after the first failure.
+	if got := strings.Count(errOut, "warning:"); got < 3 {
+		t.Errorf("expected at least 3 warnings, got %d: %q", got, errOut)
+	}
+	if !strings.Contains(errOut, "cannot reach server") {
+		t.Errorf("expected the reason in the warning, got %q", errOut)
+	}
+}
+
+// TestHeartbeatLoopRecoversWhenServerReturns: the agent keeps trying through an
+// outage, and heartbeats flow again when the server is back. We simulate the
+// outage with a server that answers 500 at first, then works.
+func TestHeartbeatLoopRecoversWhenServerReturns(t *testing.T) {
+	real := server.New(store.NewMemoryStore())
+	var healthy atomic.Bool // false = "down", true = "back"
+	var beats atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !healthy.Load() {
+			w.WriteHeader(500)
+			return
+		}
+		if strings.HasSuffix(r.URL.Path, "/heartbeat") {
+			beats.Add(1)
+		}
+		real.ServeHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+
+	cfg := testConfig(srv.URL)
+	cfg.interval = 20 * time.Millisecond
+	healthy.Store(true)
+	register(cfg, &bytes.Buffer{})
+	healthy.Store(false) // the outage starts
+
+	ctx, cancel := context.WithCancel(context.Background())
+	var out, errOut bytes.Buffer
+	done := make(chan struct{})
+	go func() {
+		heartbeatLoop(ctx, cfg, &out, &errOut)
+		close(done)
+	}()
+
+	time.Sleep(100 * time.Millisecond) // the agent fails a few times
+	healthy.Store(true)                // the server is back
+	time.Sleep(150 * time.Millisecond)
+	cancel()
+	<-done
+
+	if beats.Load() < 2 {
+		t.Errorf("expected heartbeats to flow again after the outage, got %d", beats.Load())
+	}
+	if !strings.Contains(errOut.String(), "warning:") {
+		t.Errorf("expected warnings during the outage, got %q", errOut.String())
+	}
+}
+
+// TestRunStopsWhenToldTo: run registers, heartbeats once, then stops when the
+// stop sign is up, says so, and exits with 0.
+func TestRunStopsWhenToldTo(t *testing.T) {
+	srv, _ := startServer(t)
+	var out, errOut bytes.Buffer
+
+	code := run(stopped(), []string{"--name", "node-1", "--server", srv.URL}, &out, &errOut)
+
+	if code != 0 {
+		t.Fatalf("expected exit code 0, got %d (stderr: %q)", code, errOut.String())
+	}
+	if !strings.Contains(out.String(), "sending a heartbeat every") {
+		t.Errorf("expected the 'sending a heartbeat every' line, got %q", out.String())
+	}
+	if !strings.Contains(out.String(), "agent stopped") {
+		t.Errorf("expected 'agent stopped', got %q", out.String())
+	}
+}
+
+// TestRunKeepsGoingUntilStopped: with a stop sign that goes up later, run keeps
+// heartbeating in the meantime, and only then exits with 0.
+func TestRunKeepsGoingUntilStopped(t *testing.T) {
+	srv, beats := startCountingServer(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	var out, errOut bytes.Buffer
+	finished := make(chan int)
+
+	go func() {
+		finished <- run(ctx, []string{"--name", "node-1", "--server", srv.URL, "--interval", "20ms"}, &out, &errOut)
+	}()
+
+	time.Sleep(250 * time.Millisecond)
+	cancel()
+
+	select {
+	case code := <-finished:
+		if code != 0 {
+			t.Errorf("expected exit code 0, got %d (stderr: %q)", code, errOut.String())
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("run did not return after it was told to stop")
+	}
+	// 1 heartbeat on startup plus several from the loop.
+	if got := beats.Load(); got < 3 {
+		t.Errorf("expected at least 3 heartbeats, got %d", got)
 	}
 }

@@ -10,6 +10,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -18,6 +19,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/signal"
 	"time"
 
 	"github.com/SardaKartik/miniorch/internal/api"
@@ -43,13 +45,21 @@ type config struct {
 // main is a thin wrapper, the same idea as in mo: plug in the real arguments and
 // the real screen, and exit with whatever number run returns.
 func main() {
-	// os.Args[0] is the program name, so we pass everything after it.
-	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
+	// ctx is the "stop sign". It goes up when the user presses Ctrl+C.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+
+	code := run(ctx, os.Args[1:], os.Stdout, os.Stderr)
+
+	// We call stop() ourselves, and not with `defer`, because os.Exit ends the
+	// program at once and would skip any deferred call.
+	stop()
+	os.Exit(code)
 }
 
 // run does the real work and returns the exit code (0 = fine, 1 = failed).
-// Taking args/stdout/stderr as inputs lets a test plug in fake ones.
-func run(args []string, stdout, stderr io.Writer) int {
+// Taking ctx/args/stdout/stderr as inputs lets a test plug in fake ones: a test
+// passes a stop sign it controls, so run does not have to wait for Ctrl+C.
+func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	cfg, err := parseFlags(args, stderr)
 	if err != nil {
 		// -h / --help is not a failure: the usage text was already printed.
@@ -75,6 +85,12 @@ func run(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "error:", err)
 		return 1
 	}
+
+	// Keep saying "I'm alive" until the user presses Ctrl+C.
+	fmt.Fprintf(stdout, "sending a heartbeat every %s (press Ctrl+C to stop)\n", cfg.interval)
+	heartbeatLoop(ctx, cfg, stdout, stderr)
+
+	fmt.Fprintln(stdout, "agent stopped")
 	return 0
 }
 
@@ -178,5 +194,32 @@ func heartbeat(cfg config, stdout io.Writer) error {
 	default:
 		reply, _ := io.ReadAll(resp.Body)
 		return fmt.Errorf("unexpected reply from server: %d %s", resp.StatusCode, reply)
+	}
+}
+
+// heartbeatLoop sends a heartbeat every cfg.interval until ctx is cancelled
+// (the user pressed Ctrl+C). It returns only when it is told to stop.
+//
+// A failed heartbeat does NOT stop the agent: it prints a warning and tries again
+// at the next tick. A machine should keep trying, not give up because the server
+// was busy for a moment.
+func heartbeatLoop(ctx context.Context, cfg config, stdout, stderr io.Writer) {
+	// The alarm clock. It rings every cfg.interval. Stop it when we leave, so it
+	// does not keep running in the background.
+	ticker := time.NewTicker(cfg.interval)
+	defer ticker.Stop()
+
+	for {
+		// Wait for whichever happens first.
+		select {
+		case <-ctx.Done():
+			// The stop sign went up: leave the loop.
+			return
+		case <-ticker.C:
+			// The alarm rang: send a heartbeat.
+			if err := heartbeat(cfg, stdout); err != nil {
+				fmt.Fprintln(stderr, "warning:", err)
+			}
+		}
 	}
 }
