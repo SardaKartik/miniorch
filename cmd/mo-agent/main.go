@@ -73,20 +73,15 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fmt.Fprintf(stdout, "agent starting: node=%s gpus=%d server=%s interval=%s\n",
 		cfg.name, cfg.gpus, cfg.server, cfg.interval)
 
-	// Tell the server this machine exists. If that fails, report why and stop
-	// with exit code 1. (Later we will retry instead of giving up.)
-	if err := register(cfg, stdout); err != nil {
-		fmt.Fprintln(stderr, "error:", err)
-		return 1
+	// Register, waiting for the server if it is not up yet.
+	if !registerWithRetry(ctx, cfg, stdout, stderr) {
+		// Ctrl+C was pressed before we ever got registered.
+		fmt.Fprintln(stdout, "agent stopped")
+		return 0
 	}
 
-	// Say "I'm alive" once. (Next we will repeat this on a timer.)
-	if err := heartbeat(cfg, stdout); err != nil {
-		fmt.Fprintln(stderr, "error:", err)
-		return 1
-	}
-
-	// Keep saying "I'm alive" until the user presses Ctrl+C.
+	// Say "I'm alive" once straight away, then keep doing it until Ctrl+C.
+	beat(cfg, stdout, stderr)
 	fmt.Fprintf(stdout, "sending a heartbeat every %s (press Ctrl+C to stop)\n", cfg.interval)
 	heartbeatLoop(ctx, cfg, stdout, stderr)
 
@@ -167,6 +162,56 @@ func register(cfg config, stdout io.Writer) error {
 	}
 }
 
+// registerWithRetry keeps trying to register until it works, waiting one
+// interval between attempts. It returns true once registered, or false if the
+// user pressed Ctrl+C first.
+//
+// A machine that boots before the server is up must not give up: it just waits.
+func registerWithRetry(ctx context.Context, cfg config, stdout, stderr io.Writer) bool {
+	// A `for` with no condition repeats FOREVER. We do not know how many attempts
+	// it will take (the server might be down for a minute or for an hour), so
+	// there is no counter like `i < 5`. The loop ends only through a `return`
+	// inside it: true when registering works, false when Ctrl+C is pressed.
+	for {
+		err := register(cfg, stdout)
+		if err == nil {
+			return true
+		}
+		fmt.Fprintf(stderr, "warning: %v (trying again in %s)\n", err, cfg.interval)
+
+		// Wait one interval, but stop waiting at once if Ctrl+C is pressed.
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(cfg.interval):
+		}
+	}
+}
+
+// beat sends one heartbeat and deals with whatever happens. It never stops the
+// agent: a problem is reported as a warning, and the next beat tries again.
+//
+//	worked          nothing more to do
+//	node forgotten  the server restarted and lost its board: register again
+//	anything else   warn, and try again at the next beat
+func beat(cfg config, stdout, stderr io.Writer) {
+	err := heartbeat(cfg, stdout)
+
+	switch {
+	case err == nil:
+		// All good.
+	case errors.Is(err, errNodeGone):
+		// "node not found": the server has forgotten us. Say so, and register
+		// again. (Registering also stamps a fresh last-seen time.)
+		fmt.Fprintln(stderr, "warning: the server forgot this node, registering again")
+		if regErr := register(cfg, stdout); regErr != nil {
+			fmt.Fprintln(stderr, "warning:", regErr)
+		}
+	default:
+		fmt.Fprintln(stderr, "warning:", err)
+	}
+}
+
 // heartbeat tells the server "I'm alive" (POST /nodes/<name>/heartbeat).
 // The server writes the time, from its own clock. We send no body.
 //
@@ -216,10 +261,8 @@ func heartbeatLoop(ctx context.Context, cfg config, stdout, stderr io.Writer) {
 			// The stop sign went up: leave the loop.
 			return
 		case <-ticker.C:
-			// The alarm rang: send a heartbeat.
-			if err := heartbeat(cfg, stdout); err != nil {
-				fmt.Fprintln(stderr, "warning:", err)
-			}
+			// The alarm rang: send a heartbeat (and cope with any trouble).
+			beat(cfg, stdout, stderr)
 		}
 	}
 }

@@ -459,17 +459,28 @@ func TestRunTwiceIsFine(t *testing.T) {
 	}
 }
 
-// TestRunServerDown: with no server, run fails with code 1 and says why on stderr.
+// TestRunServerDown: with no server the agent does NOT give up and exit 1. It
+// warns that it cannot reach the server and waits. Here the stop sign is already
+// up, so after the first failed attempt it stops (exit 0) without registering.
 func TestRunServerDown(t *testing.T) {
 	var out, errOut bytes.Buffer
 
 	code := run(stopped(), []string{"--name", "node-1", "--server", deadServerURL()}, &out, &errOut)
 
-	if code != 1 {
-		t.Errorf("expected exit code 1, got %d", code)
+	if code != 0 {
+		t.Errorf("expected exit code 0 (stopped by the user), got %d", code)
 	}
 	if !strings.Contains(errOut.String(), "cannot reach server") {
 		t.Errorf("expected 'cannot reach server' on stderr, got %q", errOut.String())
+	}
+	if !strings.Contains(errOut.String(), "trying again") {
+		t.Errorf("expected a 'trying again' message, got %q", errOut.String())
+	}
+	if !strings.Contains(out.String(), "agent stopped") {
+		t.Errorf("expected 'agent stopped', got %q", out.String())
+	}
+	if strings.Contains(out.String(), "heartbeat sent") {
+		t.Errorf("no heartbeat can be sent before registering, got %q", out.String())
 	}
 }
 
@@ -708,5 +719,248 @@ func TestRunKeepsGoingUntilStopped(t *testing.T) {
 	// 1 heartbeat on startup plus several from the loop.
 	if got := beats.Load(); got < 3 {
 		t.Errorf("expected at least 3 heartbeats, got %d", got)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Coping with trouble: waiting for the server, and a server that forgets.
+// ---------------------------------------------------------------------------
+
+// startFlakyServer is a real server that can be switched "down" (every request
+// gets a 500) and "up" (requests work). It lets a test play out an outage.
+// The board behind it is returned so the test can look at, or wipe, it.
+func startFlakyServer(t *testing.T) (srv *httptest.Server, board *store.MemoryStore, up *atomic.Bool) {
+	t.Helper()
+	board = store.NewMemoryStore()
+	real := server.New(board)
+	up = &atomic.Bool{}
+	up.Store(true)
+
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !up.Load() {
+			w.WriteHeader(500)
+			return
+		}
+		real.ServeHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	return srv, board, up
+}
+
+// TestRegisterWithRetryWaitsForServer: the server is down at first and comes up
+// later. The agent keeps trying and registers once it can.
+func TestRegisterWithRetryWaitsForServer(t *testing.T) {
+	srv, board, up := startFlakyServer(t)
+	up.Store(false) // the server is down when the agent starts
+	cfg := testConfig(srv.URL)
+	cfg.interval = 20 * time.Millisecond
+
+	var out, errOut bytes.Buffer
+	result := make(chan bool)
+	go func() { result <- registerWithRetry(context.Background(), cfg, &out, &errOut) }()
+
+	time.Sleep(120 * time.Millisecond) // the agent fails a few times
+	up.Store(true)                     // the server comes up
+
+	select {
+	case ok := <-result:
+		if !ok {
+			t.Fatal("expected registration to succeed once the server was up")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("registerWithRetry did not finish after the server came up")
+	}
+	if _, found := board.GetNode("node-1"); !found {
+		t.Error("the node is not on the board")
+	}
+	if got := strings.Count(errOut.String(), "trying again"); got < 2 {
+		t.Errorf("expected at least 2 'trying again' warnings while waiting, got %d", got)
+	}
+}
+
+// TestRegisterWithRetryStopsOnCancel: if Ctrl+C is pressed while waiting, it
+// returns false straight away, even if the interval is very long.
+func TestRegisterWithRetryStopsOnCancel(t *testing.T) {
+	cfg := testConfig(deadServerURL())
+	cfg.interval = time.Hour // the wait between attempts is an hour...
+	ctx, cancel := context.WithCancel(context.Background())
+	var out, errOut bytes.Buffer
+	result := make(chan bool)
+	go func() { result <- registerWithRetry(ctx, cfg, &out, &errOut) }()
+
+	time.Sleep(50 * time.Millisecond)
+	cancel() // ...but Ctrl+C is pressed
+
+	select {
+	case ok := <-result:
+		if ok {
+			t.Fatal("registration cannot have succeeded: nothing is listening")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("it kept waiting after Ctrl+C was pressed")
+	}
+}
+
+// TestRunStopsWhileWaitingForServer: the whole agent, with the server down the
+// whole time. It keeps warning, and Ctrl+C ends it cleanly with exit 0.
+func TestRunStopsWhileWaitingForServer(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	var out, errOut bytes.Buffer
+	finished := make(chan int)
+	args := []string{"--name", "node-1", "--server", deadServerURL(), "--interval", "20ms"}
+	go func() { finished <- run(ctx, args, &out, &errOut) }()
+
+	time.Sleep(150 * time.Millisecond)
+	cancel()
+
+	select {
+	case code := <-finished:
+		if code != 0 {
+			t.Errorf("expected exit code 0, got %d", code)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("run did not return after Ctrl+C")
+	}
+	if got := strings.Count(errOut.String(), "trying again"); got < 3 {
+		t.Errorf("expected several 'trying again' warnings, got %d: %q", got, errOut.String())
+	}
+	if !strings.Contains(out.String(), "agent stopped") {
+		t.Errorf("expected 'agent stopped', got %q", out.String())
+	}
+}
+
+// TestRunStartsOnceServerComesUp: the agent starts before the server, then the
+// server arrives. The agent registers and goes on to send heartbeats.
+func TestRunStartsOnceServerComesUp(t *testing.T) {
+	srv, board, up := startFlakyServer(t)
+	up.Store(false)
+	ctx, cancel := context.WithCancel(context.Background())
+	var out, errOut bytes.Buffer
+	finished := make(chan int)
+	args := []string{"--name", "node-1", "--gpus", "4", "--server", srv.URL, "--interval", "20ms"}
+	go func() { finished <- run(ctx, args, &out, &errOut) }()
+
+	time.Sleep(100 * time.Millisecond)
+	up.Store(true)
+	time.Sleep(200 * time.Millisecond)
+	cancel()
+
+	if code := <-finished; code != 0 {
+		t.Fatalf("expected exit code 0, got %d (stderr: %q)", code, errOut.String())
+	}
+	node, found := board.GetNode("node-1")
+	if !found {
+		t.Fatal("the node was never registered")
+	}
+	if node.Spec.GPUs != 4 {
+		t.Errorf("expected 4 GPUs, got %d", node.Spec.GPUs)
+	}
+	if !strings.Contains(out.String(), "heartbeat sent") {
+		t.Errorf("expected heartbeats after registering, got %q", out.String())
+	}
+}
+
+// TestBeatQuietWhenAllGood: a normal heartbeat prints nothing to stderr.
+func TestBeatQuietWhenAllGood(t *testing.T) {
+	srv, _ := startServer(t)
+	cfg := testConfig(srv.URL)
+	register(cfg, &bytes.Buffer{})
+	var out, errOut bytes.Buffer
+
+	beat(cfg, &out, &errOut)
+
+	if errOut.String() != "" {
+		t.Errorf("expected no warnings, got %q", errOut.String())
+	}
+	if !strings.Contains(out.String(), "heartbeat sent") {
+		t.Errorf("expected 'heartbeat sent', got %q", out.String())
+	}
+}
+
+// TestBeatRegistersAgainWhenNodeForgotten: the server lost the node (a restart
+// wipes its memory). The next heartbeat gets "node not found", and the agent
+// registers again by itself.
+func TestBeatRegistersAgainWhenNodeForgotten(t *testing.T) {
+	srv, board := startServer(t)
+	cfg := testConfig(srv.URL)
+	register(cfg, &bytes.Buffer{})
+	board.DeleteNode("node-1") // the "restart": the server forgets the node
+	var out, errOut bytes.Buffer
+
+	beat(cfg, &out, &errOut)
+
+	if !strings.Contains(errOut.String(), "forgot this node") {
+		t.Errorf("expected a 'forgot this node' warning, got %q", errOut.String())
+	}
+	if !strings.Contains(out.String(), "registered node") {
+		t.Errorf("expected the agent to register again, got %q", out.String())
+	}
+	node, found := board.GetNode("node-1")
+	if !found {
+		t.Fatal("the node is still missing after the agent should have registered again")
+	}
+	if node.Spec.GPUs != 4 {
+		t.Errorf("expected 4 GPUs, got %d", node.Spec.GPUs)
+	}
+}
+
+// TestBeatWarnsOnOtherErrors: any other problem (here, a 500) is only a warning.
+// The agent must NOT start re-registering, because the node is not forgotten.
+func TestBeatWarnsOnOtherErrors(t *testing.T) {
+	srv := startBrokenServer(t)
+	var out, errOut bytes.Buffer
+
+	beat(testConfig(srv.URL), &out, &errOut)
+
+	if !strings.Contains(errOut.String(), "warning:") || !strings.Contains(errOut.String(), "500") {
+		t.Errorf("expected a warning with the status, got %q", errOut.String())
+	}
+	if strings.Contains(errOut.String(), "forgot this node") {
+		t.Errorf("a 500 is not a forgotten node, got %q", errOut.String())
+	}
+	if strings.Contains(out.String(), "registered") {
+		t.Errorf("the agent must not re-register on a 500, got %q", out.String())
+	}
+}
+
+// TestBeatWarnsWhenServerDown: an unreachable server is only a warning too.
+func TestBeatWarnsWhenServerDown(t *testing.T) {
+	var out, errOut bytes.Buffer
+
+	beat(testConfig(deadServerURL()), &out, &errOut)
+
+	if !strings.Contains(errOut.String(), "cannot reach server") {
+		t.Errorf("expected 'cannot reach server', got %q", errOut.String())
+	}
+}
+
+// TestLoopRecoversFromServerRestart: the whole story. The agent is running and
+// heartbeating. The server "restarts" (its board is wiped). The agent notices on
+// its next beat, registers again, and the node is back on the board.
+func TestLoopRecoversFromServerRestart(t *testing.T) {
+	srv, board := startServer(t)
+	cfg := testConfig(srv.URL)
+	cfg.interval = 20 * time.Millisecond
+	register(cfg, &bytes.Buffer{})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	var out, errOut bytes.Buffer
+	done := make(chan struct{})
+	go func() {
+		heartbeatLoop(ctx, cfg, &out, &errOut)
+		close(done)
+	}()
+
+	time.Sleep(60 * time.Millisecond)
+	board.DeleteNode("node-1")         // the server restarts and forgets the node
+	time.Sleep(200 * time.Millisecond) // the agent notices and registers again
+	cancel()
+	<-done
+
+	if _, found := board.GetNode("node-1"); !found {
+		t.Error("the agent did not register the node again after the server forgot it")
+	}
+	if !strings.Contains(errOut.String(), "forgot this node") {
+		t.Errorf("expected the 'forgot this node' warning, got %q", errOut.String())
 	}
 }
