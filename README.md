@@ -2,9 +2,10 @@
 
 A small, Kubernetes-style orchestrator for GPU jobs and LLM serving, written in Go.
 
-> **Status: early, and growing.** The "board" is built and tested: the API server, the
-> store, and the `mo` command for jobs and nodes. The workers that act on the board (agent,
-> scheduler, controller) are next. See [Status](#status) for exactly what works today.
+> **Status: early, and growing.** The "board" is built and tested (API server, store, the
+> `mo` command), and so are two workers: the node agent (registers a machine and sends
+> heartbeats) and the scheduler (gives waiting jobs a node). Running jobs and the controller
+> are next. See [Status](#status) for exactly what works today.
 
 ## What it is
 
@@ -33,8 +34,10 @@ It aims to handle two kinds of workloads:
 | `mo` CLI: get, create, delete for jobs and nodes, table output | done |
 | Node last-seen time, set at registration and by each heartbeat | done |
 | Heartbeat route (`POST /nodes/{name}/heartbeat`) | done |
-| Agent (registers a node, sends heartbeats) | next |
-| Scheduler, job running, controller | planned |
+| Agent `mo-agent`: registers a node, sends heartbeats, retries until the server is up, re-registers if the server forgets it | done |
+| Scheduler `mo-scheduler`: gives each `Pending` job a node with enough free GPUs (best fit, highest priority first) | done |
+| Agent runs the jobs given to it and reports `Running` / `Succeeded` / `Failed` | next |
+| Controller (silent node becomes `NotReady`, its jobs go back to `Pending`) | planned |
 | Persistent store, watch, job queue and priorities | planned |
 | Model serving (vLLM router, autoscaler) | planned |
 
@@ -73,6 +76,28 @@ node-1   4      Ready
 ```
 
 `mo` is a snapshot of the code when you built it. After changing `cmd/mo`, build it again.
+
+### Try the agent and the scheduler
+
+Keep `mo-server` running, then start each of these in its own terminal:
+
+```bash
+go run ./cmd/mo-agent --name node-1 --gpus 4      # a machine with 4 GPUs: registers, then heartbeats
+go run ./cmd/mo-scheduler                         # looks at the board every 2 seconds
+```
+
+Create some jobs and watch them get a node:
+
+```bash
+./mo create -f examples/job.json
+./mo get job train-demo
+# {"name":"train-demo", ... "status":{"phase":"Scheduled","node":"node-1"}}
+```
+
+Both programs stop cleanly with Ctrl+C. Order does not matter: the scheduler can start
+before the agent, and jobs can be created before any node exists. A job that does not fit
+stays `Pending` and is tried again every round. Flags: `mo-agent --name --gpus --server
+--interval`, `mo-scheduler --server --interval`.
 
 ### The forms
 
@@ -116,9 +141,9 @@ nothing. Errors reply as `{"error": "..."}`.
 
 ```
    mo (CLI) ---------+
-   scheduler --------+--->  mo-server (front desk)  --->  store (the board)
-   agent ------------+
-   controller -------+
+   mo-scheduler -----+
+   mo-agent ---------+--->  mo-server (front desk)  --->  store (the board)
+   controller -------+      (controller: planned)
 ```
 
 Everyone talks only to the front desk. Workers never talk to each other: they read and
@@ -137,10 +162,24 @@ Two rules the design follows:
 | `mo` | Command-line client | kubectl | done |
 | `mo-server` | API, validation | kube-apiserver | done |
 | store | Single source of truth | etcd | done (in memory) |
-| `mo-agent` | Runs on each node: registers it, sends heartbeats, runs jobs | kubelet | next |
-| scheduler | Gives each `Pending` job a node with enough free GPUs | kube-scheduler | planned |
+| `mo-agent` | Runs on each node: registers it and sends heartbeats (running jobs comes next) | kubelet | done, except running jobs |
+| `mo-scheduler` | Gives each `Pending` job a node with enough free GPUs | kube-scheduler | done |
 | controller | Marks silent nodes `NotReady`, puts their jobs back to `Pending` | controller-manager | planned |
 | router, autoscaler | Model serving | Service / HPA | planned |
+
+### How the scheduler decides
+
+It is stateless: every round it reads the whole board and works everything out again.
+
+1. For each `Ready` node: free GPUs = its GPUs minus the GPUs of jobs `Scheduled` or
+   `Running` on it. Nodes that are not `Ready` are never used.
+2. Take the `Pending` jobs that have no node, highest priority first (ties by name).
+3. Give each job the node that would be left with the fewest free GPUs ("best fit"), so big
+   empty nodes stay free for big jobs. A job lives on exactly one node.
+4. A job that fits nowhere is skipped and stays `Pending`.
+
+The decision logic is a plain function (`internal/scheduler`) with no network code. The
+`mo-scheduler` program is the thin part that reads the board and writes the answers back.
 
 Diagrams are in [`docs/`](docs): [`architecture.svg`](docs/architecture.svg) (who talks to
 whom), [`job-lifecycle.svg`](docs/job-lifecycle.svg) (a job from `Pending` to done) and
@@ -155,8 +194,9 @@ make test-v   # all tests, no cache, every test name printed
 make smoke    # live end-to-end checks with curl (start mo-server first; Windows/PowerShell)
 ```
 
-- Unit tests cover the store (including many goroutines at once), the HTTP routes, and the
-  `mo` CLI (each CLI test starts a real throwaway server).
+- Unit tests cover the store (including many goroutines at once), the HTTP routes, the
+  `mo` CLI, the agent, the scheduler's decisions, and the scheduler program. Most of these
+  start a real throwaway server.
 - Tests are checked by breaking the code on purpose and confirming a test fails.
 - `make smoke` sends real HTTP requests to a running server and cleans up after itself.
 
@@ -166,18 +206,20 @@ make smoke    # live end-to-end checks with curl (start mo-server first; Windows
 cmd/
   mo/            the CLI
   mo-server/     the API server
+  mo-agent/      runs on each machine: registers it, sends heartbeats
+  mo-scheduler/  gives waiting jobs a node
   demo/, race/   small throwaway programs used while learning
 internal/
   api/           the Job and Node types
   store/         the in-memory board
   server/        the HTTP routes and validation
+  scheduler/     the scheduling decisions (pure logic, no network)
 examples/        sample forms (job.json, node.json, bad.json is an invalid one)
 docs/            diagrams
 scripts/         smoke.ps1, the end-to-end check
 ```
 
-Planned additions: `cmd/mo-agent`, and `internal/` packages for the scheduler, controller,
-router and autoscaler.
+Planned additions: a controller, and packages for the router and autoscaler.
 
 ## Roadmap
 
@@ -185,8 +227,8 @@ router and autoscaler.
 - [x] Declarative API: create, get, list, delete jobs and nodes (JSON forms)
 - [x] Status updates through the API, with allowed phases
 - [x] Node last-seen time, and a heartbeat route (the server's clock writes it)
-- [ ] A node agent that registers and sends heartbeats
-- [ ] Scheduler with GPU tracking (GPUs can be fake for testing)
+- [x] A node agent that registers and sends heartbeats
+- [x] Scheduler with GPU tracking (GPUs can be fake for testing)
 - [ ] Agent runs jobs and reports `Running` / `Succeeded` / `Failed`
 - [ ] Controller: silent node becomes `NotReady`, its jobs go back to `Pending`
 - [ ] Persistent store (bbolt or SQLite)
@@ -194,8 +236,9 @@ router and autoscaler.
 - [ ] Version numbers to catch two writers changing the same object
 
 ### Batch (Slurm / AX style)
-- [ ] Job queue: jobs wait when GPUs are full
-- [ ] Priorities and fair ordering
+- [x] Job queue: jobs wait when GPUs are full (they stay `Pending` and are retried)
+- [x] Priorities: higher priority gets GPUs first (no preemption yet; fair ordering later)
+- [ ] Multi-piece (gang) jobs that need several nodes at once
 - [ ] Suspend and resume a job
 - [ ] Custom resource types
 
