@@ -12,6 +12,12 @@
 //	List    show every note                 (List / ListNodes)
 //	Delete  take a note down                (Delete / DeleteNode)
 //	Update  change a note's status only     (UpdateJobStatus / UpdateNodeStatus)
+//
+// Every note carries a Version. It is 1 when the note is created and goes up by
+// 1 on every change (a status update, or a node's heartbeat). Only the store
+// writes it. Later, a writer will say "I looked at version 3" and the store will
+// refuse the change if the note has moved on, so two writers cannot silently
+// overwrite each other.
 package store
 
 import (
@@ -84,7 +90,9 @@ func (s *MemoryStore) Create(job api.Job) error {
 		return &JobAlreadyExistsError{job.Name}
 	}
 
-	// New name: save the job under its name.
+	// New name: save the job under its name. A brand new job is always version 1,
+	// whatever number the caller put in the form: only the store owns the version.
+	job.Version = 1
 	s.jobs[job.Name] = job
 	return nil
 }
@@ -149,6 +157,10 @@ func (s *MemoryStore) UpdateJobStatus(name string, status api.JobStatus) (api.Jo
 	//    was. job is a copy, so this does not touch the map yet.
 	job.Status = status
 
+	// Every change makes a new version: 3 becomes 4 (++ means "add 1"). This is
+	// how a writer can later tell that the job moved on since it last looked.
+	job.Version++
+
 	// 3. Put the changed copy back under the same name.
 	s.jobs[name] = job
 	return job, true
@@ -202,7 +214,9 @@ func (s *MemoryStore) CreateNode(node api.Node) error {
 		return &NodeAlreadyExistsError{node.Name}
 	}
 
-	// New name: save the node under its name.
+	// New name: save the node under its name. Like a job, a new node always starts
+	// at version 1, whatever the caller sent.
+	node.Version = 1
 	s.nodes[node.Name] = node
 	return nil
 }
@@ -273,6 +287,9 @@ func (s *MemoryStore) UpdateNodeStatus(name string, status api.NodeStatus) (api.
 	// 3. Change ONLY the status. The spec (the GPU count) stays as it was.
 	node.Status = status
 
+	// Every change makes a new version (see UpdateJobStatus).
+	node.Version++
+
 	// 4. Put the changed copy back under the same name.
 	s.nodes[name] = node
 	return node, true
@@ -299,6 +316,12 @@ func (s *MemoryStore) Heartbeat(name string, now time.Time) (api.Node, bool) {
 	//    even if it had been marked NotReady before.
 	node.Status.LastHeartbeat = now
 	node.Status.Phase = "Ready"
+
+	// A heartbeat IS a change (the last-seen time moved), so it makes a new
+	// version too. If someone read the node a moment ago and decides to mark it
+	// NotReady, their write will be refused later because the node has just
+	// proved it is alive.
+	node.Version++
 
 	// 3. Put the changed copy back under the same name.
 	s.nodes[name] = node

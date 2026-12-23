@@ -926,3 +926,142 @@ func TestHeartbeatErrorWritesStatusOnce(t *testing.T) {
 		t.Errorf("expected the status to be written once, got %d times", rec.calls)
 	}
 }
+
+// ---------------------------------------------------------------------------
+// Version numbers through the API.
+// ---------------------------------------------------------------------------
+
+// decodeJob reads a job out of a reply.
+func decodeJob(t *testing.T, rec *httptest.ResponseRecorder) api.Job {
+	t.Helper()
+	var job api.Job
+	if err := json.Unmarshal(rec.Body.Bytes(), &job); err != nil {
+		t.Fatalf("reply is not valid JSON: %v (body: %s)", err, rec.Body.String())
+	}
+	return job
+}
+
+// TestCreateJobReplyShowsVersionOne: the reply to a create already carries the
+// version, and it is 1.
+func TestCreateJobReplyShowsVersionOne(t *testing.T) {
+	h := newTestServer()
+
+	rec := do(t, h, "POST", "/jobs", validJob)
+
+	expectStatus(t, rec, 201)
+	if job := decodeJob(t, rec); job.Version != 1 {
+		t.Errorf("expected version 1, got %d", job.Version)
+	}
+	if !strings.Contains(rec.Body.String(), `"version":1`) {
+		t.Errorf("the JSON should contain the key \"version\", got %s", rec.Body.String())
+	}
+}
+
+// TestCreateJobIgnoresVersionInTheForm: a user cannot choose the version.
+func TestCreateJobIgnoresVersionInTheForm(t *testing.T) {
+	h := newTestServer()
+
+	rec := do(t, h, "POST", "/jobs", `{"name":"j","version":99,"spec":{"image":"x"}}`)
+
+	expectStatus(t, rec, 201)
+	if job := decodeJob(t, rec); job.Version != 1 {
+		t.Errorf("a form claiming version 99 must still start at 1, got %d", job.Version)
+	}
+}
+
+// TestUpdateJobStatusRaisesVersion: the reply shows the new number, and a later
+// GET agrees.
+func TestUpdateJobStatusRaisesVersion(t *testing.T) {
+	h := newTestServer()
+	do(t, h, "POST", "/jobs", validJob)
+
+	rec := do(t, h, "PUT", "/jobs/train-demo/status", `{"phase":"Scheduled","node":"node-1"}`)
+
+	expectStatus(t, rec, 200)
+	if job := decodeJob(t, rec); job.Version != 2 {
+		t.Errorf("expected version 2 in the reply, got %d", job.Version)
+	}
+	got := do(t, h, "GET", "/jobs/train-demo", "")
+	if job := decodeJob(t, got); job.Version != 2 {
+		t.Errorf("expected version 2 on a later GET, got %d", job.Version)
+	}
+}
+
+// TestRejectedUpdateDoesNotRaiseVersion: a bad phase is refused with 400 and
+// changes nothing, including the version.
+func TestRejectedUpdateDoesNotRaiseVersion(t *testing.T) {
+	h := newTestServer()
+	do(t, h, "POST", "/jobs", validJob)
+
+	rec := do(t, h, "PUT", "/jobs/train-demo/status", `{"phase":"Runing"}`)
+
+	expectStatus(t, rec, 400)
+	got := do(t, h, "GET", "/jobs/train-demo", "")
+	if job := decodeJob(t, got); job.Version != 1 {
+		t.Errorf("a refused update must leave the version at 1, got %d", job.Version)
+	}
+}
+
+// TestListJobsShowsVersions: the list a scheduler reads carries each version.
+func TestListJobsShowsVersions(t *testing.T) {
+	h := newTestServer()
+	do(t, h, "POST", "/jobs", validJob)
+	do(t, h, "PUT", "/jobs/train-demo/status", `{"phase":"Running","node":"node-1"}`)
+
+	rec := do(t, h, "GET", "/jobs", "")
+
+	var jobs []api.Job
+	if err := json.Unmarshal(rec.Body.Bytes(), &jobs); err != nil {
+		t.Fatalf("reply is not valid JSON: %v", err)
+	}
+	if len(jobs) != 1 || jobs[0].Version != 2 {
+		t.Errorf("expected one job at version 2, got %+v", jobs)
+	}
+}
+
+// TestNodeVersionStartsAtOneAndHeartbeatRaisesIt: registering gives version 1,
+// and each heartbeat adds 1.
+func TestNodeVersionStartsAtOneAndHeartbeatRaisesIt(t *testing.T) {
+	clock := &fakeClock{current: moment(10, 0)}
+	h := newClockServer(clock)
+	do(t, h, "POST", "/nodes", validNode)
+	if node := getNodeBody(t, h, "node-1"); node.Version != 1 {
+		t.Fatalf("expected version 1 after registering, got %d", node.Version)
+	}
+
+	clock.set(moment(10, 1))
+	rec := do(t, h, "POST", "/nodes/node-1/heartbeat", "")
+
+	expectStatus(t, rec, 200)
+	if node := getNodeBody(t, h, "node-1"); node.Version != 2 {
+		t.Errorf("expected version 2 after one heartbeat, got %d", node.Version)
+	}
+}
+
+// TestNodeStatusUpdateRaisesVersion: marking a node NotReady is a change too.
+func TestNodeStatusUpdateRaisesVersion(t *testing.T) {
+	h := newTestServer()
+	do(t, h, "POST", "/nodes", validNode)
+
+	rec := do(t, h, "PUT", "/nodes/node-1/status", `{"phase":"NotReady"}`)
+
+	expectStatus(t, rec, 200)
+	if node := getNodeBody(t, h, "node-1"); node.Version != 2 {
+		t.Errorf("expected version 2, got %d", node.Version)
+	}
+}
+
+// TestCreateNodeReplyShowsVersionOne: a node's create reply carries version 1,
+// and ignores a version the caller tried to choose.
+func TestCreateNodeReplyShowsVersionOne(t *testing.T) {
+	h := newTestServer()
+
+	rec := do(t, h, "POST", "/nodes", `{"name":"node-1","version":99,"spec":{"gpus":4}}`)
+
+	expectStatus(t, rec, 201)
+	var node api.Node
+	json.Unmarshal(rec.Body.Bytes(), &node)
+	if node.Version != 1 {
+		t.Errorf("expected version 1, got %d", node.Version)
+	}
+}

@@ -590,3 +590,200 @@ func TestConcurrentHeartbeats(t *testing.T) {
 		}
 	}
 }
+
+// ---------------------------------------------------------------------------
+// Version numbers: 1 when a note is created, +1 on every change.
+// ---------------------------------------------------------------------------
+
+// TestCreateStartsAtVersionOne: a new job and a new node are both version 1.
+func TestCreateStartsAtVersionOne(t *testing.T) {
+	s := NewMemoryStore()
+	s.Create(api.Job{Name: "j"})
+	s.CreateNode(api.Node{Name: "n"})
+
+	job, _ := s.Get("j")
+	node, _ := s.GetNode("n")
+
+	if job.Version != 1 {
+		t.Errorf("job: expected version 1, got %d", job.Version)
+	}
+	if node.Version != 1 {
+		t.Errorf("node: expected version 1, got %d", node.Version)
+	}
+}
+
+// TestCreateIgnoresTheVersionTheCallerSent: only the store owns the version, so
+// a form that claims version 99 still starts at 1.
+func TestCreateIgnoresTheVersionTheCallerSent(t *testing.T) {
+	s := NewMemoryStore()
+	s.Create(api.Job{Name: "j", Version: 99})
+	s.CreateNode(api.Node{Name: "n", Version: 99})
+
+	job, _ := s.Get("j")
+	node, _ := s.GetNode("n")
+
+	if job.Version != 1 || node.Version != 1 {
+		t.Errorf("expected both to start at 1, got job %d and node %d", job.Version, node.Version)
+	}
+}
+
+// TestUpdateJobStatusBumpsVersion: each status update adds 1, so 1 -> 2 -> 3.
+func TestUpdateJobStatusBumpsVersion(t *testing.T) {
+	s := NewMemoryStore()
+	s.Create(api.Job{Name: "j"})
+
+	first, _ := s.UpdateJobStatus("j", api.JobStatus{Phase: "Scheduled", Node: "n"})
+	second, _ := s.UpdateJobStatus("j", api.JobStatus{Phase: "Running", Node: "n"})
+
+	if first.Version != 2 || second.Version != 3 {
+		t.Errorf("expected versions 2 then 3, got %d then %d", first.Version, second.Version)
+	}
+	stored, _ := s.Get("j")
+	if stored.Version != 3 {
+		t.Errorf("the saved job should be version 3, got %d", stored.Version)
+	}
+}
+
+// TestUpdateNodeStatusBumpsVersion: same for a node's status.
+func TestUpdateNodeStatusBumpsVersion(t *testing.T) {
+	s := NewMemoryStore()
+	s.CreateNode(api.Node{Name: "n"})
+
+	updated, _ := s.UpdateNodeStatus("n", api.NodeStatus{Phase: "NotReady"})
+
+	if updated.Version != 2 {
+		t.Errorf("expected version 2, got %d", updated.Version)
+	}
+}
+
+// TestHeartbeatBumpsVersion: a heartbeat is a change (the last-seen time moves),
+// so it makes a new version too.
+func TestHeartbeatBumpsVersion(t *testing.T) {
+	s := NewMemoryStore()
+	s.CreateNode(api.Node{Name: "n"})
+
+	first, _ := s.Heartbeat("n", at(10, 0))
+	second, _ := s.Heartbeat("n", at(10, 1))
+
+	if first.Version != 2 || second.Version != 3 {
+		t.Errorf("expected versions 2 then 3, got %d then %d", first.Version, second.Version)
+	}
+}
+
+// TestUpdateOfMissingNoteMakesNoVersion: a failed update (no such note) changes
+// nothing, and does not invent a note.
+func TestUpdateOfMissingNoteMakesNoVersion(t *testing.T) {
+	s := NewMemoryStore()
+
+	job, found := s.UpdateJobStatus("ghost", api.JobStatus{Phase: "Running"})
+
+	if found || job.Version != 0 {
+		t.Errorf("expected not found and version 0, got found=%v version=%d", found, job.Version)
+	}
+	if _, exists := s.Get("ghost"); exists {
+		t.Error("a failed update must not create the job")
+	}
+}
+
+// TestReadingDoesNotChangeTheVersion: Get and List only look. Looking is not a
+// change, so the number stays put.
+func TestReadingDoesNotChangeTheVersion(t *testing.T) {
+	s := NewMemoryStore()
+	s.Create(api.Job{Name: "j"})
+	s.CreateNode(api.Node{Name: "n"})
+
+	for range 5 {
+		s.Get("j")
+		s.List()
+		s.GetNode("n")
+		s.ListNodes()
+	}
+
+	job, _ := s.Get("j")
+	node, _ := s.GetNode("n")
+	if job.Version != 1 || node.Version != 1 {
+		t.Errorf("reading must not bump versions, got job %d and node %d", job.Version, node.Version)
+	}
+}
+
+// TestVersionIsPerNote: changing one note does not move any other note's number.
+func TestVersionIsPerNote(t *testing.T) {
+	s := NewMemoryStore()
+	s.Create(api.Job{Name: "a"})
+	s.Create(api.Job{Name: "b"})
+
+	s.UpdateJobStatus("a", api.JobStatus{Phase: "Running"})
+
+	a, _ := s.Get("a")
+	b, _ := s.Get("b")
+	if a.Version != 2 || b.Version != 1 {
+		t.Errorf("expected a=2 and b=1, got a=%d b=%d", a.Version, b.Version)
+	}
+}
+
+// TestListShowsVersions: the version is part of what List returns, so a worker
+// that reads the whole board sees each note's number.
+func TestListShowsVersions(t *testing.T) {
+	s := NewMemoryStore()
+	s.Create(api.Job{Name: "a"})
+	s.UpdateJobStatus("a", api.JobStatus{Phase: "Scheduled"})
+
+	jobs := s.List()
+
+	if len(jobs) != 1 || jobs[0].Version != 2 {
+		t.Errorf("expected one job at version 2, got %+v", jobs)
+	}
+}
+
+// TestSpecIsKeptWhenVersionBumps: a status update raises the version but leaves
+// the spec exactly as it was.
+func TestSpecIsKeptWhenVersionBumps(t *testing.T) {
+	s := NewMemoryStore()
+	s.Create(api.Job{Name: "j", Spec: api.JobSpec{Image: "img", GPUs: 2, Priority: 7}})
+
+	updated, _ := s.UpdateJobStatus("j", api.JobStatus{Phase: "Running"})
+
+	if updated.Spec.Image != "img" || updated.Spec.GPUs != 2 || updated.Spec.Priority != 7 {
+		t.Errorf("the spec changed: %+v", updated.Spec)
+	}
+}
+
+// TestRecreatedNoteStartsAtOneAgain: delete a note and create it again, and it
+// is a brand new note with a fresh counter.
+func TestRecreatedNoteStartsAtOneAgain(t *testing.T) {
+	s := NewMemoryStore()
+	s.Create(api.Job{Name: "j"})
+	s.UpdateJobStatus("j", api.JobStatus{Phase: "Running"})
+	s.Delete("j")
+
+	s.Create(api.Job{Name: "j"})
+
+	job, _ := s.Get("j")
+	if job.Version != 1 {
+		t.Errorf("expected a fresh version 1, got %d", job.Version)
+	}
+}
+
+// TestConcurrentUpdatesAreAllCounted: 50 goroutines each change the same job.
+// Every change must be counted, so the version ends at 1 + 50. If the update were
+// not protected by the lock, some changes would be lost and the number would be
+// lower.
+func TestConcurrentUpdatesAreAllCounted(t *testing.T) {
+	s := NewMemoryStore()
+	s.Create(api.Job{Name: "j"})
+
+	var wg sync.WaitGroup
+	for range 50 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			s.UpdateJobStatus("j", api.JobStatus{Phase: "Running"})
+		}()
+	}
+	wg.Wait()
+
+	job, _ := s.Get("j")
+	if job.Version != 51 {
+		t.Errorf("expected version 51 after 50 changes, got %d", job.Version)
+	}
+}

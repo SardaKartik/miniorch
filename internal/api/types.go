@@ -44,6 +44,12 @@ type Job struct {
 	Name   string    `json:"name"`
 	Spec   JobSpec   `json:"spec"`
 	Status JobStatus `json:"status"`
+
+	// Version counts how many times this job has been changed. It starts at 1 and
+	// goes up by 1 on every change, so a writer can say "I looked at version 3"
+	// and the board can refuse the write if the job has moved on since.
+	// The store sets it. The user cannot choose it.
+	Version int `json:"version"`
 }
 
 // JobSpec is the DESIRED state: what the user asks for.
@@ -83,6 +89,9 @@ type Node struct {
 	Name   string     `json:"name"`
 	Spec   NodeSpec   `json:"spec"`
 	Status NodeStatus `json:"status"`
+
+	// Version works the same way as for Job: 1 at the start, +1 per change.
+	Version int `json:"version"`
 }
 
 // NodeSpec is what the machine says about itself: how big it is.

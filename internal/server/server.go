@@ -104,7 +104,12 @@ func (s *server) createJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 5. Reply with the created job and status 201 (Created).
+	// 5. Reply with the job AS SAVED, and status 201 (Created). The store adds
+	//    things the form did not have (the version), so we read the saved copy
+	//    back instead of echoing the form: the reply must match the board.
+	if saved, found := s.store.Get(job.Name); found {
+		job = saved
+	}
 	writeJSON(w, 201, job)
 }
 
@@ -280,7 +285,11 @@ func (s *server) createNode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 5. Reply with the created node and status 201 (Created).
+	// 5. Reply with the node AS SAVED, and status 201 (Created). Same reason as
+	//    createJob: the store sets the version, so read the saved copy back.
+	if saved, found := s.store.GetNode(node.Name); found {
+		node = saved
+	}
 	writeJSON(w, 201, node)
 }
 
