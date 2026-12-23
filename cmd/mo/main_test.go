@@ -22,6 +22,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/SardaKartik/miniorch/internal/api"
 	"github.com/SardaKartik/miniorch/internal/server"
 	"github.com/SardaKartik/miniorch/internal/store"
 )
@@ -111,7 +112,8 @@ func TestCreateThenGetJobs(t *testing.T) {
 }
 
 // TestGetJobsTableColumns: each job is one row, with the values in the right
-// columns: NAME IMAGE GPUS PRIORITY PHASE.
+// columns: NAME IMAGE GPUS PRIORITY PHASE NODE. (A new job has no node yet, so
+// the last column shows "-".)
 func TestGetJobsTableColumns(t *testing.T) {
 	srv := newServer(t)
 	mo(srv.URL, "create", "-f", writeFile(t, validJob))
@@ -129,8 +131,14 @@ func TestGetJobsTableColumns(t *testing.T) {
 	// tabwriter adds does not matter.
 	header := strings.Fields(lines[0])
 	row := strings.Fields(lines[1])
-	wantHeader := []string{"NAME", "IMAGE", "GPUS", "PRIORITY", "PHASE"}
-	wantRow := []string{"train-demo", "pytorch", "1", "10", "Pending"}
+	wantHeader := []string{"NAME", "IMAGE", "GPUS", "PRIORITY", "PHASE", "NODE"}
+	wantRow := []string{"train-demo", "pytorch", "1", "10", "Pending", "-"}
+
+	// Same number of columns in the header and the row, and no extras: a loop
+	// over wantHeader alone would never notice a column that is added or lost.
+	if len(header) != len(wantHeader) || len(row) != len(wantRow) {
+		t.Fatalf("expected %d columns, got header %v and row %v", len(wantHeader), header, row)
+	}
 
 	for i := range wantHeader {
 		if header[i] != wantHeader[i] {
@@ -139,6 +147,47 @@ func TestGetJobsTableColumns(t *testing.T) {
 		if row[i] != wantRow[i] {
 			t.Errorf("row column %d: expected %q, got %q", i, wantRow[i], row[i])
 		}
+	}
+}
+
+// TestPrintJobsShowsTheNode: a job that has been given a node shows its name in
+// the NODE column, and a job that has not shows "-". printJobs is called
+// directly with ready-made jobs, so no server is needed.
+func TestPrintJobsShowsTheNode(t *testing.T) {
+	jobs := []api.Job{
+		{Name: "placed", Spec: api.JobSpec{Image: "img", GPUs: 2, Priority: 5},
+			Status: api.JobStatus{Phase: "Scheduled", Node: "node-1"}},
+		{Name: "waiting", Spec: api.JobSpec{Image: "img", GPUs: 8, Priority: 1},
+			Status: api.JobStatus{Phase: "Pending"}},
+	}
+	var out bytes.Buffer
+
+	printJobs(&out, jobs)
+
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(lines) != 3 {
+		t.Fatalf("expected a header and 2 rows, got %d lines:\n%s", len(lines), out.String())
+	}
+	placed := strings.Fields(lines[1])
+	waiting := strings.Fields(lines[2])
+	if len(placed) != 6 || placed[4] != "Scheduled" || placed[5] != "node-1" {
+		t.Errorf("placed job: expected phase Scheduled and node node-1, got %v", placed)
+	}
+	if len(waiting) != 6 || waiting[4] != "Pending" || waiting[5] != "-" {
+		t.Errorf("waiting job: expected phase Pending and node -, got %v", waiting)
+	}
+}
+
+// TestPrintJobsHeaderHasNodeColumn: the header names the new column, in capitals
+// like the others.
+func TestPrintJobsHeaderHasNodeColumn(t *testing.T) {
+	var out bytes.Buffer
+
+	printJobs(&out, nil)
+
+	header := strings.Fields(out.String())
+	if len(header) == 0 || header[len(header)-1] != "NODE" {
+		t.Errorf("expected the last header column to be NODE, got %v", header)
 	}
 }
 

@@ -469,10 +469,16 @@ func printJobs(w io.Writer, jobs []api.Job) {
 	//   0    no special flags
 	tw := tabwriter.NewWriter(w, 0, 0, 3, ' ', 0)
 	// \t separates columns, \n ends the row.
-	fmt.Fprintln(tw, "NAME\tIMAGE\tGPUS\tPRIORITY\tPHASE")
+	fmt.Fprintln(tw, "NAME\tIMAGE\tGPUS\tPRIORITY\tPHASE\tNODE")
 	for _, j := range jobs {
-		fmt.Fprintf(tw, "%s\t%s\t%d\t%d\t%s\n",
-			j.Name, j.Spec.Image, j.Spec.GPUs, j.Spec.Priority, j.Status.Phase)
+		// A job that has not been given a node yet has an empty node. Show "-"
+		// instead of nothing, so the column is never blank.
+		node := j.Status.Node
+		if node == "" {
+			node = "-"
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%d\t%d\t%s\t%s\n",
+			j.Name, j.Spec.Image, j.Spec.GPUs, j.Spec.Priority, j.Status.Phase, node)
 	}
 
 	// Nothing is written until Flush. Forgetting it prints an empty screen.

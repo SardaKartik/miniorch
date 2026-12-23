@@ -67,8 +67,9 @@ Example output:
 
 ```
 $ mo get jobs
-NAME         IMAGE     GPUS   PRIORITY   PHASE
-train-demo   pytorch   1      10         Pending
+NAME         IMAGE     GPUS   PRIORITY   PHASE       NODE
+train-demo   pytorch   1      10         Scheduled   node-1
+big-job      pytorch   8      1          Pending     -
 
 $ mo get nodes
 NAME     GPUS   STATUS
