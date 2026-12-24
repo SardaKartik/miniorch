@@ -1065,3 +1065,233 @@ func TestCreateNodeReplyShowsVersionOne(t *testing.T) {
 		t.Errorf("expected version 1, got %d", node.Version)
 	}
 }
+
+// ---------------------------------------------------------------------------
+// The version in a status update: accepted, or refused with 409.
+// ---------------------------------------------------------------------------
+
+// TestJobUpdateWithMatchingVersionIsAccepted: the caller saw version 1 and the
+// job is still at 1, so the update works and the job becomes version 2.
+func TestJobUpdateWithMatchingVersionIsAccepted(t *testing.T) {
+	h := newTestServer()
+	do(t, h, "POST", "/jobs", validJob)
+
+	rec := do(t, h, "PUT", "/jobs/train-demo/status", `{"phase":"Scheduled","node":"node-1","version":1}`)
+
+	expectStatus(t, rec, 200)
+	if job := decodeJob(t, rec); job.Version != 2 || job.Status.Node != "node-1" {
+		t.Errorf("expected version 2 on node-1, got %+v", job)
+	}
+}
+
+// TestJobUpdateWithStaleVersionGets409: someone else changed the job first, so a
+// caller still holding version 1 is refused, and the job is left exactly as the
+// other writer made it.
+func TestJobUpdateWithStaleVersionGets409(t *testing.T) {
+	h := newTestServer()
+	do(t, h, "POST", "/jobs", validJob)
+	do(t, h, "PUT", "/jobs/train-demo/status", `{"phase":"Scheduled","node":"node-a"}`) // now version 2
+
+	rec := do(t, h, "PUT", "/jobs/train-demo/status", `{"phase":"Scheduled","node":"node-b","version":1}`)
+
+	expectStatus(t, rec, 409)
+	got := decodeJob(t, do(t, h, "GET", "/jobs/train-demo", ""))
+	if got.Status.Node != "node-a" || got.Version != 2 {
+		t.Errorf("a refused update must change nothing, got %+v", got)
+	}
+}
+
+// TestConflictReplyExplainsItself: the 409 carries an error message, so a person
+// or a program can tell it is a version conflict.
+func TestConflictReplyExplainsItself(t *testing.T) {
+	h := newTestServer()
+	do(t, h, "POST", "/jobs", validJob)
+
+	rec := do(t, h, "PUT", "/jobs/train-demo/status", `{"phase":"Running","version":7}`)
+
+	expectStatus(t, rec, 409)
+	if !strings.Contains(rec.Body.String(), "changed since you read it") {
+		t.Errorf("expected a conflict message, got %s", rec.Body.String())
+	}
+}
+
+// TestJobUpdateWithoutVersionStillWorks: callers that send no version behave as
+// before, even though the job has moved on many times.
+func TestJobUpdateWithoutVersionStillWorks(t *testing.T) {
+	h := newTestServer()
+	do(t, h, "POST", "/jobs", validJob)
+	do(t, h, "PUT", "/jobs/train-demo/status", `{"phase":"Scheduled","node":"node-1"}`)
+	do(t, h, "PUT", "/jobs/train-demo/status", `{"phase":"Running","node":"node-1"}`)
+
+	rec := do(t, h, "PUT", "/jobs/train-demo/status", `{"phase":"Succeeded","node":"node-1"}`)
+
+	expectStatus(t, rec, 200)
+	if job := decodeJob(t, rec); job.Version != 4 {
+		t.Errorf("expected version 4, got %d", job.Version)
+	}
+}
+
+// TestJobUpdateWithVersionZeroSkipsTheCheck: an explicit 0 means "do not check".
+func TestJobUpdateWithVersionZeroSkipsTheCheck(t *testing.T) {
+	h := newTestServer()
+	do(t, h, "POST", "/jobs", validJob)
+	do(t, h, "PUT", "/jobs/train-demo/status", `{"phase":"Running","node":"node-1"}`) // version 2
+
+	rec := do(t, h, "PUT", "/jobs/train-demo/status", `{"phase":"Pending","version":0}`)
+
+	expectStatus(t, rec, 200)
+}
+
+// TestJobUpdateWithNegativeVersionIsRejected: a negative number is nonsense. It is
+// refused with 400 and changes nothing.
+func TestJobUpdateWithNegativeVersionIsRejected(t *testing.T) {
+	h := newTestServer()
+	do(t, h, "POST", "/jobs", validJob)
+
+	rec := do(t, h, "PUT", "/jobs/train-demo/status", `{"phase":"Running","version":-1}`)
+
+	expectStatus(t, rec, 400)
+	if got := decodeJob(t, do(t, h, "GET", "/jobs/train-demo", "")); got.Version != 1 {
+		t.Errorf("a refused update must leave the version at 1, got %d", got.Version)
+	}
+}
+
+// TestJobUpdateWithTextVersionIsRejected: "version":"two" is not a number.
+func TestJobUpdateWithTextVersionIsRejected(t *testing.T) {
+	h := newTestServer()
+	do(t, h, "POST", "/jobs", validJob)
+
+	rec := do(t, h, "PUT", "/jobs/train-demo/status", `{"phase":"Running","version":"two"}`)
+
+	expectStatus(t, rec, 400)
+}
+
+// TestUpdateOfMissingJobWithVersionIs404: no such job is 404, not 409, whatever
+// version was sent.
+func TestUpdateOfMissingJobWithVersionIs404(t *testing.T) {
+	h := newTestServer()
+
+	rec := do(t, h, "PUT", "/jobs/ghost/status", `{"phase":"Running","version":3}`)
+
+	expectStatus(t, rec, 404)
+}
+
+// TestBadPhaseIsStillRefusedFirst: a bad phase is 400 even when the version is
+// stale, so a bad request never reaches the store.
+func TestBadPhaseIsStillRefusedFirst(t *testing.T) {
+	h := newTestServer()
+	do(t, h, "POST", "/jobs", validJob)
+
+	rec := do(t, h, "PUT", "/jobs/train-demo/status", `{"phase":"Runing","version":9}`)
+
+	expectStatus(t, rec, 400)
+}
+
+// TestTwoWritersWithTheSameVersion: both read version 1. The first wins (200),
+// the second is refused (409) and does not overwrite the first.
+func TestTwoWritersWithTheSameVersion(t *testing.T) {
+	h := newTestServer()
+	do(t, h, "POST", "/jobs", validJob)
+
+	first := do(t, h, "PUT", "/jobs/train-demo/status", `{"phase":"Scheduled","node":"first","version":1}`)
+	second := do(t, h, "PUT", "/jobs/train-demo/status", `{"phase":"Scheduled","node":"second","version":1}`)
+
+	expectStatus(t, first, 200)
+	expectStatus(t, second, 409)
+	if got := decodeJob(t, do(t, h, "GET", "/jobs/train-demo", "")); got.Status.Node != "first" {
+		t.Errorf("the first writer's change must survive, got node %q", got.Status.Node)
+	}
+}
+
+// TestJobUpdateKeepsTheSpecWhenVersionIsSent: the version field is only a check.
+// It must not leak into, or change, the spec.
+func TestJobUpdateKeepsTheSpecWhenVersionIsSent(t *testing.T) {
+	h := newTestServer()
+	do(t, h, "POST", "/jobs", `{"name":"j","spec":{"image":"img","gpus":2,"priority":7}}`)
+
+	rec := do(t, h, "PUT", "/jobs/j/status", `{"phase":"Running","node":"n","version":1}`)
+
+	expectStatus(t, rec, 200)
+	job := decodeJob(t, rec)
+	if job.Spec.Image != "img" || job.Spec.GPUs != 2 || job.Spec.Priority != 7 {
+		t.Errorf("the spec changed: %+v", job.Spec)
+	}
+}
+
+// TestNodeUpdateWithMatchingVersionIsAccepted: same as for jobs.
+func TestNodeUpdateWithMatchingVersionIsAccepted(t *testing.T) {
+	h := newTestServer()
+	do(t, h, "POST", "/nodes", validNode)
+
+	rec := do(t, h, "PUT", "/nodes/node-1/status", `{"phase":"NotReady","version":1}`)
+
+	expectStatus(t, rec, 200)
+	if node := getNodeBody(t, h, "node-1"); node.Version != 2 || node.Status.Phase != "NotReady" {
+		t.Errorf("expected NotReady at version 2, got %+v", node)
+	}
+}
+
+// TestNodeUpdateAfterHeartbeatGets409: the controller read the node at version 1,
+// then a heartbeat arrived. Marking it NotReady now would be wrong, because the
+// node has just proved it is alive.
+func TestNodeUpdateAfterHeartbeatGets409(t *testing.T) {
+	h := newTestServer()
+	do(t, h, "POST", "/nodes", validNode)
+	do(t, h, "POST", "/nodes/node-1/heartbeat", "") // now version 2
+
+	rec := do(t, h, "PUT", "/nodes/node-1/status", `{"phase":"NotReady","version":1}`)
+
+	expectStatus(t, rec, 409)
+	node := getNodeBody(t, h, "node-1")
+	if node.Status.Phase != "Ready" || node.Version != 2 {
+		t.Errorf("a refused update must change nothing, got %+v", node)
+	}
+}
+
+// TestNodeUpdateWithoutVersionStillWorks: no version means no check.
+func TestNodeUpdateWithoutVersionStillWorks(t *testing.T) {
+	h := newTestServer()
+	do(t, h, "POST", "/nodes", validNode)
+	do(t, h, "POST", "/nodes/node-1/heartbeat", "")
+
+	rec := do(t, h, "PUT", "/nodes/node-1/status", `{"phase":"NotReady"}`)
+
+	expectStatus(t, rec, 200)
+}
+
+// TestNodeUpdateWithNegativeVersionIsRejected: 400, and nothing changes.
+func TestNodeUpdateWithNegativeVersionIsRejected(t *testing.T) {
+	h := newTestServer()
+	do(t, h, "POST", "/nodes", validNode)
+
+	rec := do(t, h, "PUT", "/nodes/node-1/status", `{"phase":"NotReady","version":-5}`)
+
+	expectStatus(t, rec, 400)
+	if node := getNodeBody(t, h, "node-1"); node.Version != 1 {
+		t.Errorf("a refused update must leave the version at 1, got %d", node.Version)
+	}
+}
+
+// TestUpdateOfMissingNodeWithVersionIs404: no such node is 404, not 409.
+func TestUpdateOfMissingNodeWithVersionIs404(t *testing.T) {
+	h := newTestServer()
+
+	rec := do(t, h, "PUT", "/nodes/ghost/status", `{"phase":"NotReady","version":2}`)
+
+	expectStatus(t, rec, 404)
+}
+
+// TestNodeUpdateWithVersionKeepsTheHeartbeatTime: a caller cannot fake "I'm alive"
+// by putting a last-seen time in the body, even with a correct version.
+func TestNodeUpdateWithVersionKeepsTheHeartbeatTime(t *testing.T) {
+	clock := &fakeClock{current: moment(10, 0)}
+	h := newClockServer(clock)
+	do(t, h, "POST", "/nodes", validNode) // registered at 10:00, version 1
+
+	rec := do(t, h, "PUT", "/nodes/node-1/status", `{"phase":"NotReady","lastHeartbeat":"2030-01-01T00:00:00Z","version":1}`)
+
+	expectStatus(t, rec, 200)
+	if node := getNodeBody(t, h, "node-1"); !node.Status.LastHeartbeat.Equal(moment(10, 0)) {
+		t.Errorf("last-seen time must stay 10:00, got %v", node.Status.LastHeartbeat)
+	}
+}

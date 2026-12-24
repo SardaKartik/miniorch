@@ -4,6 +4,7 @@ package server
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"time"
 
@@ -156,33 +157,63 @@ func (s *server) deleteJob(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(204)
 }
 
+// jobStatusRequest is the body of PUT /jobs/{name}/status: a status, plus an
+// optional version.
+//
+// The embedded api.JobStatus puts "phase" and "node" at the top level of the
+// JSON, next to "version", so the body stays flat and callers that send only a
+// status keep working. A missing version reads as 0, which means "do not check".
+type jobStatusRequest struct {
+	api.JobStatus
+	Version int `json:"version"`
+}
+
 // updateJobStatus replaces the STATUS of one job (PUT /jobs/{name}/status).
 // The spec is never touched: the caller sends only a status, and the store
 // changes only the status. This is how the scheduler and the agent report
 // progress ("Scheduled on node-1", "Running", "Succeeded").
+//
+// The caller may add the version it last read. If the job has changed since,
+// the update is refused with 409 and nothing is changed, so a worker acting on
+// old information cannot overwrite a newer change.
 func (s *server) updateJobStatus(w http.ResponseWriter, r *http.Request) {
 	// 1. Read the {name} placeholder from the URL.
 	name := r.PathValue("name")
 
-	// 2. Read the JSON body into an api.JobStatus.
-	var status api.JobStatus
-	err := json.NewDecoder(r.Body).Decode(&status)
+	// 2. Read the JSON body into a jobStatusRequest (a status + optional version).
+	var req jobStatusRequest
+	err := json.NewDecoder(r.Body).Decode(&req)
 	if err != nil {
 		writeError(w, 400, "invalid JSON: "+err.Error())
 		return
 	}
 
 	// 3. Validate BEFORE touching the store, so a bad request changes nothing.
-	if !validJobPhases[status.Phase] {
+	if !validJobPhases[req.Phase] {
 		writeError(w, 400, "status.phase must be one of Pending, Scheduled, Running, Succeeded, Failed")
 		return
 	}
 
-	// 4. Ask the store to change it. It returns the updated job and whether the
-	//    job was found.
-	job, found := s.store.UpdateJobStatus(name, status)
-	if !found {
+	if req.Version < 0 {
+		writeError(w, 400, "version must not be negative")
+		return
+	}
+
+	// 4. Ask the store to change it, passing the version the caller looked at
+	//    (0 = no check). The store decides under its lock and gives one of three
+	//    answers: done, not found, or conflict.
+	job, err := s.store.UpdateJobStatusIfVersion(name, req.JobStatus, req.Version)
+	switch {
+	case errors.Is(err, store.ErrNotFound):
 		writeError(w, 404, "job not found")
+		return
+	case errors.Is(err, store.ErrConflict):
+		// Someone changed the job since the caller read it. 409 means "read it
+		// again and decide again".
+		writeError(w, 409, "job was changed since you read it; read it again and retry")
+		return
+	case err != nil:
+		writeError(w, 500, err.Error())
 		return
 	}
 
@@ -214,9 +245,20 @@ func (s *server) heartbeat(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, node)
 }
 
+// nodeStatusRequest is the body of PUT /nodes/{name}/status: a status, plus an
+// optional version. Same idea as jobStatusRequest.
+type nodeStatusRequest struct {
+	api.NodeStatus
+	Version int `json:"version"`
+}
+
 // updateNodeStatus replaces the STATUS of one node (PUT /nodes/{name}/status).
 // The spec (the GPU count) is never touched. This is how an agent reports
 // "I am Ready", and how the controller marks a silent node "NotReady".
+//
+// The caller may add the version it last read. If the node has changed since
+// (for example a heartbeat just arrived), the update is refused with 409, so a
+// controller cannot mark a node NotReady using out-of-date information.
 //
 // It changes ONLY the node. Moving that node's jobs elsewhere is the
 // controller's job, as a separate call.
@@ -224,24 +266,36 @@ func (s *server) updateNodeStatus(w http.ResponseWriter, r *http.Request) {
 	// 1. Read the {name} placeholder from the URL.
 	name := r.PathValue("name")
 
-	// 2. Read the JSON body into an api.NodeStatus.
-	var status api.NodeStatus
-	err := json.NewDecoder(r.Body).Decode(&status)
+	// 2. Read the JSON body into a nodeStatusRequest (a status + optional version).
+	var req nodeStatusRequest
+	err := json.NewDecoder(r.Body).Decode(&req)
 	if err != nil {
 		writeError(w, 400, "invalid JSON: "+err.Error())
 		return
 	}
 
 	// 3. Validate BEFORE touching the store.
-	if !validNodePhases[status.Phase] {
+	if !validNodePhases[req.Phase] {
 		writeError(w, 400, "status.phase must be one of Ready, NotReady")
 		return
 	}
+	if req.Version < 0 {
+		writeError(w, 400, "version must not be negative")
+		return
+	}
 
-	// 4. Ask the store to change it.
-	node, found := s.store.UpdateNodeStatus(name, status)
-	if !found {
+	// 4. Ask the store to change it, passing the version the caller looked at
+	//    (0 = no check).
+	node, err := s.store.UpdateNodeStatusIfVersion(name, req.NodeStatus, req.Version)
+	switch {
+	case errors.Is(err, store.ErrNotFound):
 		writeError(w, 404, "node not found")
+		return
+	case errors.Is(err, store.ErrConflict):
+		writeError(w, 409, "node was changed since you read it; read it again and retry")
+		return
+	case err != nil:
+		writeError(w, 500, err.Error())
 		return
 	}
 
