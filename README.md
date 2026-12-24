@@ -36,6 +36,7 @@ It aims to handle two kinds of workloads:
 | Heartbeat route (`POST /nodes/{name}/heartbeat`) | done |
 | Agent `mo-agent`: registers a node, sends heartbeats, retries until the server is up, re-registers if the server forgets it | done |
 | Scheduler `mo-scheduler`: gives each `Pending` job a node with enough free GPUs (best fit, highest priority first) | done |
+| Version numbers: every job and node has a `version`; a write based on old information is refused with `409` | done (the scheduler uses it; the agent will when it runs jobs) |
 | Agent runs the jobs given to it and reports `Running` / `Succeeded` / `Failed` | next |
 | Controller (silent node becomes `NotReady`, its jobs go back to `Pending`) | planned |
 | Persistent store, watch, job queue and priorities | planned |
@@ -92,8 +93,11 @@ Create some jobs and watch them get a node:
 ```bash
 ./mo create -f examples/job.json
 ./mo get job train-demo
-# {"name":"train-demo", ... "status":{"phase":"Scheduled","node":"node-1"}}
+# {"name":"train-demo", ... "status":{"phase":"Scheduled","node":"node-1"},"version":2}
 ```
+
+The `version` went from 1 to 2 because the scheduler changed the job (see
+[Version numbers](#version-numbers)).
 
 Both programs stop cleanly with Ctrl+C. Order does not matter: the scheduler can start
 before the agent, and jobs can be created before any node exists. A job that does not fit
@@ -114,8 +118,9 @@ A node (`examples/node.json`):
 { "name": "node-1", "spec": { "gpus": 4 } }
 ```
 
-You write the `spec` (what you want). You never write the `status`: the system does, and
-any status you send when creating something is ignored.
+You write the `spec` (what you want). You never write the `status` or the `version`: the
+system does, and any status or version you send when creating something is ignored (a new
+job or node always starts at version 1).
 
 ## HTTP API
 
@@ -126,17 +131,57 @@ any status you send when creating something is ignored.
 | `GET /jobs` | List jobs, sorted by name | 200 |
 | `GET /jobs/{name}` | Get one job | 200, 404 |
 | `DELETE /jobs/{name}` | Delete a job | 204, 404 |
-| `PUT /jobs/{name}/status` | Replace a job's status (spec is untouched) | 200, 400, 404 |
+| `PUT /jobs/{name}/status` | Replace a job's status (spec is untouched). Optional `version` in the body: refused if the job changed since you read it | 200, 400, 404, 409 |
 | `POST /nodes` | Register a node (status becomes `Ready`, last-seen time is stamped) | 201, 400, 409 |
 | `GET /nodes` | List nodes, sorted by name | 200 |
 | `GET /nodes/{name}` | Get one node | 200, 404 |
 | `DELETE /nodes/{name}` | Delete a node | 204, 404 |
-| `PUT /nodes/{name}/status` | Replace a node's phase (spec and last-seen time are untouched) | 200, 400, 404 |
+| `PUT /nodes/{name}/status` | Replace a node's phase (spec and last-seen time are untouched). Optional `version`, same rule as for jobs | 200, 400, 404, 409 |
 | `POST /nodes/{name}/heartbeat` | The agent's "I'm alive": the server stamps its own clock and marks the node `Ready` | 200, 404 |
 
 Allowed job phases: `Pending`, `Scheduled`, `Running`, `Succeeded`, `Failed`.
 Allowed node phases: `Ready`, `NotReady`. Anything else is rejected with 400 and changes
-nothing. Errors reply as `{"error": "..."}`.
+nothing. Errors reply as `{"error": "..."}`. A status update with a negative or non-number
+`version` is also a 400. `409` on `POST` means the name already exists; `409` on a status
+update means the version is out of date (the message tells you which).
+
+## Version numbers
+
+Several workers write to the same board, and each one reads, thinks, then writes. While it
+thinks, someone else may change the same job. A version number stops the late writer from
+silently overwriting the change.
+
+- Every job and node has a `version`. It is **1** when created and goes **up by 1 on every
+  change** (a status update, or a node's heartbeat). Only the store writes it.
+- A status update may carry the version the caller last read:
+
+  ```
+  PUT /jobs/train-demo/status
+  {"phase": "Scheduled", "node": "node-1", "version": 1}
+  ```
+
+- If the job is still at that version, the change is made and the version goes up. If not,
+  the server replies `409` and changes **nothing**. The caller reads the job again and
+  decides again.
+- The check and the change happen in one step under the store's lock, so nobody can slip in
+  between them.
+- `version` is optional. Leaving it out (or sending `0`) means "do not check", which is
+  what a person with `curl` or an old caller wants. Real versions start at 1, so `0` can
+  never be a real one. It adds no protection: it just lets callers that do not know about
+  versions keep working.
+- A version counts changes, it is not a stage of life. A job can go `Pending` -> `Scheduled`
+  -> `Pending` and look the same as before, but its version has moved on, so a stale writer
+  is still caught.
+
+Who uses it: the scheduler reads each job's version from `GET /jobs`, sends it back when it
+assigns the job, and on a `409` skips that job with a warning and tries again next round.
+It keeps nothing between rounds. The agent will do the same when it starts running jobs.
+Heartbeats do not need a version: the agent is the only writer of that field.
+
+Known limits: the counter is per object and lives in memory, so a deleted and re-created
+job starts again at 1, and a restart of `mo-server` forgets all versions. Kubernetes avoids
+the first with a unique id per object, and the second by keeping versions in etcd. A
+persistent store comes later.
 
 ## How it works
 
@@ -151,12 +196,14 @@ Everyone talks only to the front desk. Workers never talk to each other: they re
 write the board, and what they find there tells them what to do next. This is the same idea
 as Kubernetes.
 
-Two rules the design follows:
+Three rules the design follows:
 
 - **Spec vs status.** The user writes the spec (what is wanted). The system writes the
   status (what is true). The control loop compares the two.
 - **One owner per field.** For example, only a heartbeat may write a node's last-seen time,
   so marking a node `NotReady` never erases the evidence of when it was last seen.
+- **Write back what you read.** A worker sends the version it read, so a write based on old
+  information is refused (see [Version numbers](#version-numbers)).
 
 | Component | Job | Kubernetes equivalent | State |
 |---|---|---|---|
@@ -179,6 +226,10 @@ It is stateless: every round it reads the whole board and works everything out a
    empty nodes stay free for big jobs. A job lives on exactly one node.
 4. A job that fits nowhere is skipped and stays `Pending`.
 
+Each decision also carries the version of the job it was based on. When the scheduler writes
+it, a `409` means the job changed after the scheduler read it, so that job is skipped with a
+warning (not an error) and decided again next round.
+
 The decision logic is a plain function (`internal/scheduler`) with no network code. The
 `mo-scheduler` program is the thin part that reads the board and writes the answers back.
 
@@ -195,9 +246,11 @@ make test-v   # all tests, no cache, every test name printed
 make smoke    # live end-to-end checks with curl (start mo-server first; Windows/PowerShell)
 ```
 
-- Unit tests cover the store (including many goroutines at once), the HTTP routes, the
-  `mo` CLI, the agent, the scheduler's decisions, and the scheduler program. Most of these
-  start a real throwaway server.
+- Unit tests cover the store (including many goroutines at once, and 50 writers racing to
+  change the same job with the same version: exactly one wins), the HTTP routes (including
+  `409` on a stale version), the `mo` CLI, the agent, the scheduler's decisions, and the
+  scheduler program (including a job that changes between its read and its write). Most of
+  these start a real throwaway server.
 - Tests are checked by breaking the code on purpose and confirming a test fails.
 - `make smoke` sends real HTTP requests to a running server and cleans up after itself.
 
@@ -211,9 +264,9 @@ cmd/
   mo-scheduler/  gives waiting jobs a node
   demo/, race/   small throwaway programs used while learning
 internal/
-  api/           the Job and Node types
-  store/         the in-memory board
-  server/        the HTTP routes and validation
+  api/           the Job and Node types (each with a version)
+  store/         the in-memory board, and the version check
+  server/        the HTTP routes, validation and 409 replies
   scheduler/     the scheduling decisions (pure logic, no network)
 examples/        sample forms (job.json, node.json, bad.json is an invalid one)
 docs/            diagrams
@@ -234,7 +287,9 @@ Planned additions: a controller, and packages for the router and autoscaler.
 - [ ] Controller: silent node becomes `NotReady`, its jobs go back to `Pending`
 - [ ] Persistent store (bbolt or SQLite)
 - [ ] Watch (components are notified of changes instead of polling)
-- [ ] Version numbers to catch two writers changing the same object
+- [x] Version numbers to catch two writers changing the same object (`409` on a stale write; the scheduler uses it)
+- [ ] The agent and controller send versions too (when they start changing jobs)
+- [ ] Rules for which phase changes are allowed, and by whom
 
 ### Batch (Slurm / AX style)
 - [x] Job queue: jobs wait when GPUs are full (they stay `Pending` and are retried)
