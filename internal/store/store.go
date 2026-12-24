@@ -21,6 +21,7 @@
 package store
 
 import (
+	"errors"
 	"fmt"
 	"sort"
 	"sync"
@@ -48,6 +49,13 @@ type MemoryStore struct {
 	jobs  map[string]api.Job  // key = job name
 	nodes map[string]api.Node // key = node name
 }
+
+// ErrNotFound is returned when an update names a note that is not on the board.
+var ErrNotFound = errors.New("not found")
+
+// ErrConflict is returned when a writer says "I looked at version 3" but the note
+// has moved on since. The writer must read the note again and decide again.
+var ErrConflict = errors.New("the note was changed since it was read")
 
 // JobAlreadyExistsError is returned when we try to create a job whose name is
 // already on the board. It remembers which name caused the problem.
@@ -137,33 +145,45 @@ func (s *MemoryStore) List() []api.Job {
 	return jobs
 }
 
-// UpdateJobStatus replaces the status of one job and leaves its spec alone.
-// It returns the updated job and true, or an empty job and false when there is
-// no job with that name.
-func (s *MemoryStore) UpdateJobStatus(name string, status api.JobStatus) (api.Job, bool) {
-	// Write lock: we change the map, so everyone else must wait. We hold it for
-	// the whole find-change-save, so no other update can slip in between and be
-	// lost.
+// UpdateJobStatusIfVersion replaces the status of one job, but only if the job is
+// still at the version the caller looked at.
+//
+// It returns:
+//   - the updated job and nil, when the change was made
+//   - ErrNotFound, when there is no job with that name
+//   - ErrConflict, when the job's version is not the one the caller sent
+//
+// Version 0 means "do not check", because real versions start at 1.
+func (s *MemoryStore) UpdateJobStatusIfVersion(name string, status api.JobStatus, version int) (api.Job, error) {
+	// Write lock for the WHOLE function. The version check and the change must
+	// happen under the same lock, so nobody can slip in between them.
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	// 1. Find the job. If it is not on the board, there is nothing to update.
+	// 1. Find the job.
 	job, exists := s.jobs[name]
 	if !exists {
-		return api.Job{}, false
+		return api.Job{}, ErrNotFound
 	}
 
-	// 2. Change ONLY the status. The spec (what the user asked for) stays as it
-	//    was. job is a copy, so this does not touch the map yet.
+	// 2. The new step: refuse if the job moved on since the caller looked.
+	if version != 0 && job.Version != version {
+		return api.Job{}, ErrConflict
+	}
+
+	// 3. Change ONLY the status, bump the version, and save.
 	job.Status = status
-
-	// Every change makes a new version: 3 becomes 4 (++ means "add 1"). This is
-	// how a writer can later tell that the job moved on since it last looked.
 	job.Version++
-
-	// 3. Put the changed copy back under the same name.
 	s.jobs[name] = job
-	return job, true
+	return job, nil
+}
+
+// UpdateJobStatus replaces the status of one job without checking its version.
+// It returns the updated job and true, or an empty job and false when there is
+// no job with that name.
+func (s *MemoryStore) UpdateJobStatus(name string, status api.JobStatus) (api.Job, bool) {
+	job, err := s.UpdateJobStatusIfVersion(name, status, 0)
+	return job, err == nil
 }
 
 // Delete removes a job from the board.
@@ -258,41 +278,48 @@ func (s *MemoryStore) ListNodes() []api.Node {
 	return nodes
 }
 
-// UpdateNodeStatus replaces the status of one node and leaves its spec alone.
-// It returns the updated node and true, or an empty node and false when there is
-// no node with that name.
+// UpdateNodeStatusIfVersion replaces the status of one node, but only if the node
+// is still at the version the caller looked at.
 //
-// It changes the phase (Ready / NotReady) but NEVER the last-seen time: only
-// Heartbeat may write that. So when the controller marks a silent node NotReady,
-// the "last seen 10:03" evidence is kept, and nobody can fake being alive by
-// putting a time into a status update.
+// It returns:
+//   - the updated node and nil, when the change was made
+//   - ErrNotFound, when there is no node with that name
+//   - ErrConflict, when the node's version is not the one the caller sent
 //
-// It changes ONLY this node. It does not look at jobs: reacting to a node going
-// NotReady (moving its jobs elsewhere) is the controller's job, later.
-func (s *MemoryStore) UpdateNodeStatus(name string, status api.NodeStatus) (api.Node, bool) {
-	// Write lock for the whole find-change-save (same reason as UpdateJobStatus).
+// Version 0 means "do not check". Like UpdateNodeStatus, it changes the phase but
+// NEVER the last-seen time: only Heartbeat may write that.
+func (s *MemoryStore) UpdateNodeStatusIfVersion(name string, status api.NodeStatus, version int) (api.Node, error) {
+	// Write lock for the WHOLE function, so the check and the change are one step.
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	// 1. Find the node. If it is not on the board, there is nothing to update.
+	// 1. Find the node.
 	node, exists := s.nodes[name]
 	if !exists {
-		return api.Node{}, false
+		return api.Node{}, ErrNotFound
 	}
 
-	// 2. Keep the last-seen time we already have, whatever the caller sent.
-	//    Only Heartbeat may change it.
+	// 2. Refuse if the node moved on since the caller looked.
+	if version != 0 && node.Version != version {
+		return api.Node{}, ErrConflict
+	}
+
+	// 3. Keep the last-seen time we already have, whatever the caller sent.
 	status.LastHeartbeat = node.Status.LastHeartbeat
 
-	// 3. Change ONLY the status. The spec (the GPU count) stays as it was.
+	// 4. Change ONLY the status, bump the version, and save.
 	node.Status = status
-
-	// Every change makes a new version (see UpdateJobStatus).
 	node.Version++
-
-	// 4. Put the changed copy back under the same name.
 	s.nodes[name] = node
-	return node, true
+	return node, nil
+}
+
+// UpdateNodeStatus replaces the status of one node without checking its version.
+// It returns the updated node and true, or an empty node and false when there is
+// no node with that name.
+func (s *MemoryStore) UpdateNodeStatus(name string, status api.NodeStatus) (api.Node, bool) {
+	node, err := s.UpdateNodeStatusIfVersion(name, status, 0)
+	return node, err == nil
 }
 
 // Heartbeat records that a node just said "I'm alive": it sets the last-seen

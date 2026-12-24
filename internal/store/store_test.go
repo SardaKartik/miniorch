@@ -6,6 +6,7 @@
 package store
 
 import (
+	"errors"
 	"fmt"
 	"sync"
 	"testing"
@@ -785,5 +786,263 @@ func TestConcurrentUpdatesAreAllCounted(t *testing.T) {
 	job, _ := s.Get("j")
 	if job.Version != 51 {
 		t.Errorf("expected version 51 after 50 changes, got %d", job.Version)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// The version check: "I looked at version N" is accepted or refused.
+// ---------------------------------------------------------------------------
+
+// TestJobUpdateWithMatchingVersionWorks: the caller saw version 1, the job is
+// still at 1, so the change is made and the job becomes version 2.
+func TestJobUpdateWithMatchingVersionWorks(t *testing.T) {
+	s := NewMemoryStore()
+	s.Create(api.Job{Name: "j"})
+
+	job, err := s.UpdateJobStatusIfVersion("j", api.JobStatus{Phase: "Scheduled", Node: "n"}, 1)
+
+	if err != nil {
+		t.Fatalf("expected success, got %v", err)
+	}
+	if job.Version != 2 || job.Status.Phase != "Scheduled" {
+		t.Errorf("expected version 2 and phase Scheduled, got %+v", job)
+	}
+}
+
+// TestJobUpdateWithStaleVersionIsRefused: the caller saw version 1, but someone
+// else already moved the job to version 2. The change must be refused AND must
+// change nothing: not the status, not the version.
+func TestJobUpdateWithStaleVersionIsRefused(t *testing.T) {
+	s := NewMemoryStore()
+	s.Create(api.Job{Name: "j"})
+	s.UpdateJobStatus("j", api.JobStatus{Phase: "Scheduled", Node: "a"}) // now version 2
+
+	_, err := s.UpdateJobStatusIfVersion("j", api.JobStatus{Phase: "Scheduled", Node: "b"}, 1)
+
+	if !errors.Is(err, ErrConflict) {
+		t.Fatalf("expected ErrConflict, got %v", err)
+	}
+	job, _ := s.Get("j")
+	if job.Status.Node != "a" || job.Version != 2 {
+		t.Errorf("a refused update must change nothing, got %+v", job)
+	}
+}
+
+// TestJobUpdateWithFutureVersionIsRefused: a version that is too HIGH is wrong
+// too. The check is "exactly equal", not "at least".
+func TestJobUpdateWithFutureVersionIsRefused(t *testing.T) {
+	s := NewMemoryStore()
+	s.Create(api.Job{Name: "j"})
+
+	_, err := s.UpdateJobStatusIfVersion("j", api.JobStatus{Phase: "Running"}, 5)
+
+	if !errors.Is(err, ErrConflict) {
+		t.Errorf("expected ErrConflict, got %v", err)
+	}
+}
+
+// TestJobUpdateWithVersionZeroSkipsTheCheck: 0 means "do not check", so it works
+// even when the job is at version 7.
+func TestJobUpdateWithVersionZeroSkipsTheCheck(t *testing.T) {
+	s := NewMemoryStore()
+	s.Create(api.Job{Name: "j"})
+	for range 6 {
+		s.UpdateJobStatus("j", api.JobStatus{Phase: "Running"}) // now version 7
+	}
+
+	job, err := s.UpdateJobStatusIfVersion("j", api.JobStatus{Phase: "Pending"}, 0)
+
+	if err != nil || job.Version != 8 {
+		t.Errorf("expected success at version 8, got version %d, err %v", job.Version, err)
+	}
+}
+
+// TestJobUpdateOfMissingJobIsNotFound: no such job gives ErrNotFound, whether or
+// not a version was sent. It is NOT a conflict.
+func TestJobUpdateOfMissingJobIsNotFound(t *testing.T) {
+	s := NewMemoryStore()
+
+	_, err1 := s.UpdateJobStatusIfVersion("ghost", api.JobStatus{Phase: "Running"}, 0)
+	_, err2 := s.UpdateJobStatusIfVersion("ghost", api.JobStatus{Phase: "Running"}, 3)
+
+	if !errors.Is(err1, ErrNotFound) || !errors.Is(err2, ErrNotFound) {
+		t.Errorf("expected ErrNotFound both times, got %v and %v", err1, err2)
+	}
+	if _, exists := s.Get("ghost"); exists {
+		t.Error("a failed update must not create the job")
+	}
+}
+
+// TestSecondWriterWithTheSameVersionLoses: the heart of it. Two writers both read
+// version 1. The first write wins and makes version 2. The second still says
+// "version 1", so it is refused instead of silently overwriting the first.
+func TestSecondWriterWithTheSameVersionLoses(t *testing.T) {
+	s := NewMemoryStore()
+	s.Create(api.Job{Name: "j"})
+
+	_, errFirst := s.UpdateJobStatusIfVersion("j", api.JobStatus{Phase: "Scheduled", Node: "first"}, 1)
+	_, errSecond := s.UpdateJobStatusIfVersion("j", api.JobStatus{Phase: "Scheduled", Node: "second"}, 1)
+
+	if errFirst != nil {
+		t.Fatalf("the first writer should win, got %v", errFirst)
+	}
+	if !errors.Is(errSecond, ErrConflict) {
+		t.Errorf("the second writer should get ErrConflict, got %v", errSecond)
+	}
+	job, _ := s.Get("j")
+	if job.Status.Node != "first" {
+		t.Errorf("the first writer's change must survive, got node %q", job.Status.Node)
+	}
+}
+
+// TestLoopedPhaseIsStillCaughtByVersion: the reason versions exist. The job goes
+// Pending -> Scheduled -> Pending, so the phase LOOKS the same as when the writer
+// read it, but the version moved from 1 to 3, so the stale write is refused.
+func TestLoopedPhaseIsStillCaughtByVersion(t *testing.T) {
+	s := NewMemoryStore()
+	s.Create(api.Job{Name: "j", Status: api.JobStatus{Phase: "Pending"}}) // version 1
+	s.UpdateJobStatus("j", api.JobStatus{Phase: "Scheduled", Node: "n"})  // version 2
+	s.UpdateJobStatus("j", api.JobStatus{Phase: "Pending"})               // version 3
+
+	_, err := s.UpdateJobStatusIfVersion("j", api.JobStatus{Phase: "Scheduled", Node: "n"}, 1)
+
+	if !errors.Is(err, ErrConflict) {
+		t.Errorf("a writer holding version 1 must be refused, got %v", err)
+	}
+}
+
+// TestOldJobUpdateStillIgnoresVersions: the old method keeps working for callers
+// that never heard of versions.
+func TestOldJobUpdateStillIgnoresVersions(t *testing.T) {
+	s := NewMemoryStore()
+	s.Create(api.Job{Name: "j"})
+
+	_, ok1 := s.UpdateJobStatus("j", api.JobStatus{Phase: "Running"})
+	_, ok2 := s.UpdateJobStatus("j", api.JobStatus{Phase: "Pending"})
+	_, ok3 := s.UpdateJobStatus("ghost", api.JobStatus{Phase: "Pending"})
+
+	if !ok1 || !ok2 || ok3 {
+		t.Errorf("expected true, true, false, got %v, %v, %v", ok1, ok2, ok3)
+	}
+}
+
+// TestNodeUpdateWithMatchingVersionWorks: same as for jobs.
+func TestNodeUpdateWithMatchingVersionWorks(t *testing.T) {
+	s := NewMemoryStore()
+	s.CreateNode(api.Node{Name: "n"})
+
+	node, err := s.UpdateNodeStatusIfVersion("n", api.NodeStatus{Phase: "NotReady"}, 1)
+
+	if err != nil || node.Version != 2 || node.Status.Phase != "NotReady" {
+		t.Errorf("expected NotReady at version 2, got %+v, err %v", node, err)
+	}
+}
+
+// TestNodeUpdateWithStaleVersionIsRefused: the controller read the node at version
+// 1, then a heartbeat arrived (version 2). Marking it NotReady now would be wrong,
+// because the node has just proved it is alive.
+func TestNodeUpdateWithStaleVersionIsRefused(t *testing.T) {
+	s := NewMemoryStore()
+	s.CreateNode(api.Node{Name: "n"})
+	s.Heartbeat("n", at(10, 0)) // version 2, node is Ready
+
+	_, err := s.UpdateNodeStatusIfVersion("n", api.NodeStatus{Phase: "NotReady"}, 1)
+
+	if !errors.Is(err, ErrConflict) {
+		t.Fatalf("expected ErrConflict, got %v", err)
+	}
+	node, _ := s.GetNode("n")
+	if node.Status.Phase != "Ready" || node.Version != 2 {
+		t.Errorf("a refused update must change nothing, got %+v", node)
+	}
+}
+
+// TestNodeUpdateWithVersionZeroSkipsTheCheck: 0 means "do not check".
+func TestNodeUpdateWithVersionZeroSkipsTheCheck(t *testing.T) {
+	s := NewMemoryStore()
+	s.CreateNode(api.Node{Name: "n"})
+	s.Heartbeat("n", at(10, 0))
+	s.Heartbeat("n", at(10, 1)) // version 3
+
+	node, err := s.UpdateNodeStatusIfVersion("n", api.NodeStatus{Phase: "NotReady"}, 0)
+
+	if err != nil || node.Version != 4 {
+		t.Errorf("expected success at version 4, got version %d, err %v", node.Version, err)
+	}
+}
+
+// TestNodeUpdateOfMissingNodeIsNotFound: no such node gives ErrNotFound.
+func TestNodeUpdateOfMissingNodeIsNotFound(t *testing.T) {
+	s := NewMemoryStore()
+
+	_, err := s.UpdateNodeStatusIfVersion("ghost", api.NodeStatus{Phase: "NotReady"}, 2)
+
+	if !errors.Is(err, ErrNotFound) {
+		t.Errorf("expected ErrNotFound, got %v", err)
+	}
+}
+
+// TestNodeUpdateWithVersionKeepsTheHeartbeatTime: the checked update must still
+// never write the last-seen time, same as the unchecked one.
+func TestNodeUpdateWithVersionKeepsTheHeartbeatTime(t *testing.T) {
+	s := NewMemoryStore()
+	s.CreateNode(api.Node{Name: "n"})
+	s.Heartbeat("n", at(10, 0)) // version 2
+
+	node, err := s.UpdateNodeStatusIfVersion("n", api.NodeStatus{Phase: "NotReady", LastHeartbeat: at(23, 59)}, 2)
+
+	if err != nil {
+		t.Fatalf("expected success, got %v", err)
+	}
+	if !node.Status.LastHeartbeat.Equal(at(10, 0)) {
+		t.Errorf("last-seen time must stay 10:00, got %v", node.Status.LastHeartbeat)
+	}
+}
+
+// TestOldNodeUpdateStillIgnoresVersions: the old method keeps working.
+func TestOldNodeUpdateStillIgnoresVersions(t *testing.T) {
+	s := NewMemoryStore()
+	s.CreateNode(api.Node{Name: "n"})
+
+	_, ok1 := s.UpdateNodeStatus("n", api.NodeStatus{Phase: "NotReady"})
+	_, ok2 := s.UpdateNodeStatus("ghost", api.NodeStatus{Phase: "NotReady"})
+
+	if !ok1 || ok2 {
+		t.Errorf("expected true then false, got %v and %v", ok1, ok2)
+	}
+}
+
+// TestRacingWritersOnlyOneWins: 50 writers all read version 1 and all try to
+// write at once. Exactly ONE may succeed; the other 49 get ErrConflict. If the
+// check and the change were not under the same lock, several could slip through.
+func TestRacingWritersOnlyOneWins(t *testing.T) {
+	s := NewMemoryStore()
+	s.Create(api.Job{Name: "j"})
+
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	wins, conflicts := 0, 0
+	for range 50 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := s.UpdateJobStatusIfVersion("j", api.JobStatus{Phase: "Scheduled"}, 1)
+			mu.Lock()
+			defer mu.Unlock()
+			if err == nil {
+				wins++
+			} else if errors.Is(err, ErrConflict) {
+				conflicts++
+			}
+		}()
+	}
+	wg.Wait()
+
+	if wins != 1 || conflicts != 49 {
+		t.Errorf("expected 1 win and 49 conflicts, got %d and %d", wins, conflicts)
+	}
+	job, _ := s.Get("j")
+	if job.Version != 2 {
+		t.Errorf("exactly one change should be counted, version is %d", job.Version)
 	}
 }
