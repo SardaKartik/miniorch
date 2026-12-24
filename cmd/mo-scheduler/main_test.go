@@ -655,3 +655,197 @@ func TestRunServerDownStillStopsCleanly(t *testing.T) {
 		t.Errorf("expected 'scheduler stopped', got %q", out.String())
 	}
 }
+
+// ---------------------------------------------------------------------------
+// Versions: the scheduler sends the version it read, and survives a conflict.
+// ---------------------------------------------------------------------------
+
+// TestAssignSendsTheVersion: the version in the decision goes to the server in
+// the request body, next to the phase and the node.
+func TestAssignSendsTheVersion(t *testing.T) {
+	var body string
+	srv, _ := startWrappedServer(t, func(w http.ResponseWriter, r *http.Request) bool {
+		var buf bytes.Buffer
+		buf.ReadFrom(r.Body)
+		body = buf.String()
+		w.WriteHeader(200)
+		return true
+	})
+
+	assign(testConfig(srv.URL), scheduler.Assignment{Job: "a", Node: "node-1", Version: 3})
+
+	if !strings.Contains(body, `"version":3`) {
+		t.Errorf("the body must carry the version, got %s", body)
+	}
+	if !strings.Contains(body, `"phase":"Scheduled"`) || !strings.Contains(body, `"node":"node-1"`) {
+		t.Errorf("the phase and node must still be there, got %s", body)
+	}
+}
+
+// TestAssignWithMatchingVersionWorks: the job is at version 1 and the decision
+// was made from version 1.
+func TestAssignWithMatchingVersionWorks(t *testing.T) {
+	srv, board := startServer(t)
+	addJob(board, "train", 1, 0) // version 1
+
+	err := assign(testConfig(srv.URL), scheduler.Assignment{Job: "train", Node: "node-1", Version: 1})
+
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	got, _ := board.Get("train")
+	if got.Status.Node != "node-1" || got.Version != 2 {
+		t.Errorf("expected node-1 at version 2, got %+v", got)
+	}
+}
+
+// TestAssignWithStaleVersionIsAConflict: the job moved on after the scheduler read
+// it. The write is refused, the error says so, and the board is not changed.
+func TestAssignWithStaleVersionIsAConflict(t *testing.T) {
+	srv, board := startServer(t)
+	addJob(board, "train", 1, 0)                                    // version 1
+	board.UpdateJobStatus("train", api.JobStatus{Phase: "Pending"}) // version 2, looks the same
+
+	err := assign(testConfig(srv.URL), scheduler.Assignment{Job: "train", Node: "node-1", Version: 1})
+
+	if !errors.Is(err, errJobChanged) {
+		t.Fatalf("expected errJobChanged, got %v", err)
+	}
+	got, _ := board.Get("train")
+	if got.Status.Node != "" || got.Version != 2 {
+		t.Errorf("a refused write must change nothing, got %+v", got)
+	}
+}
+
+// TestAssignConflictIsNotMistakenForGone: 409 and 404 are different answers.
+func TestAssignConflictIsNotMistakenForGone(t *testing.T) {
+	srv, board := startServer(t)
+	addJob(board, "train", 1, 0)
+
+	gone := assign(testConfig(srv.URL), scheduler.Assignment{Job: "ghost", Node: "n", Version: 1})
+	board.UpdateJobStatus("train", api.JobStatus{Phase: "Pending"})
+	changed := assign(testConfig(srv.URL), scheduler.Assignment{Job: "train", Node: "n", Version: 1})
+
+	if !errors.Is(gone, errJobGone) || errors.Is(gone, errJobChanged) {
+		t.Errorf("a missing job must be errJobGone only, got %v", gone)
+	}
+	if !errors.Is(changed, errJobChanged) || errors.Is(changed, errJobGone) {
+		t.Errorf("a changed job must be errJobChanged only, got %v", changed)
+	}
+}
+
+// TestRoundWithRealVersionsStillPlacesJobs: a normal round reads the real versions
+// from the server and sends them back, and the server accepts them.
+func TestRoundWithRealVersionsStillPlacesJobs(t *testing.T) {
+	srv, board := startServer(t)
+	addNode(board, "node-1", 4)
+	addJob(board, "a", 1, 0)
+	board.UpdateJobStatus("a", api.JobStatus{Phase: "Pending"}) // version 2, so a real number is needed
+	var out, errOut bytes.Buffer
+
+	placed, err := scheduleOnce(testConfig(srv.URL), &out, &errOut)
+
+	if err != nil || placed != 1 {
+		t.Fatalf("expected 1 placed, got %d, %v (warnings: %q)", placed, err, errOut.String())
+	}
+	got, _ := board.Get("a")
+	if got.Status.Node != "node-1" || got.Version != 3 {
+		t.Errorf("expected node-1 at version 3, got %+v", got)
+	}
+}
+
+// TestScheduleOnceSkipsAJobThatChangedMidRound: between the scheduler reading the
+// board and writing to it, someone puts job "a" through a change that leaves it
+// looking exactly the same (Pending, no node) but at a new version. The old phase
+// check could not notice this; the version does. "a" is skipped with a warning, "b"
+// is still placed, and the round is not an error.
+func TestScheduleOnceSkipsAJobThatChangedMidRound(t *testing.T) {
+	var board *store.MemoryStore
+	changed := false
+	srv, b := startWrappedServer(t, func(w http.ResponseWriter, r *http.Request) bool {
+		if r.Method == "PUT" && strings.Contains(r.URL.Path, "/jobs/a/") && !changed {
+			changed = true
+			board.UpdateJobStatus("a", api.JobStatus{Phase: "Pending"}) // version 1 -> 2
+		}
+		return false
+	})
+	board = b
+	addNode(board, "node-1", 4)
+	addJob(board, "a", 1, 9)
+	addJob(board, "b", 1, 1)
+	var out, errOut bytes.Buffer
+
+	placed, err := scheduleOnce(testConfig(srv.URL), &out, &errOut)
+
+	if err != nil {
+		t.Fatalf("a conflict must not fail the round: %v", err)
+	}
+	if placed != 1 {
+		t.Errorf("expected only b placed, got %d", placed)
+	}
+	if !strings.Contains(errOut.String(), `job "a" changed since it was read`) {
+		t.Errorf("expected a 'changed' warning for a, got %q", errOut.String())
+	}
+	if strings.Contains(errOut.String(), "cannot schedule") {
+		t.Errorf("a conflict is not a failure, got %q", errOut.String())
+	}
+	a, _ := board.Get("a")
+	if a.Status.Node != "" || a.Status.Phase != "Pending" {
+		t.Errorf("a must be left alone, got %+v", a.Status)
+	}
+	if b2, _ := board.Get("b"); b2.Status.Phase != "Scheduled" {
+		t.Errorf("b should still be scheduled, got %q", b2.Status.Phase)
+	}
+}
+
+// TestSkippedJobIsPlacedOnTheNextRound: the skip is only for this round. The next
+// round reads the new version and places the job.
+func TestSkippedJobIsPlacedOnTheNextRound(t *testing.T) {
+	var board *store.MemoryStore
+	changed := false
+	srv, b := startWrappedServer(t, func(w http.ResponseWriter, r *http.Request) bool {
+		if r.Method == "PUT" && strings.Contains(r.URL.Path, "/jobs/a/") && !changed {
+			changed = true
+			board.UpdateJobStatus("a", api.JobStatus{Phase: "Pending"})
+		}
+		return false
+	})
+	board = b
+	addNode(board, "node-1", 4)
+	addJob(board, "a", 1, 0)
+	var out, errOut bytes.Buffer
+
+	first, _ := scheduleOnce(testConfig(srv.URL), &out, &errOut)
+	second, err := scheduleOnce(testConfig(srv.URL), &out, &errOut)
+
+	if first != 0 || second != 1 || err != nil {
+		t.Fatalf("expected 0 then 1 placed, got %d then %d (err %v)", first, second, err)
+	}
+	if a, _ := board.Get("a"); a.Status.Node != "node-1" || a.Status.Phase != "Scheduled" {
+		t.Errorf("a should be placed after the retry, got %+v", a.Status)
+	}
+}
+
+// TestConflictDoesNotStopTheRest: a conflict on the first job must not stop the
+// scheduler from writing the others in the same round.
+func TestConflictDoesNotStopTheRest(t *testing.T) {
+	var board *store.MemoryStore
+	srv, b := startWrappedServer(t, func(w http.ResponseWriter, r *http.Request) bool {
+		if r.Method == "PUT" && strings.Contains(r.URL.Path, "/jobs/a/") {
+			board.UpdateJobStatus("a", api.JobStatus{Phase: "Pending"})
+		}
+		return false
+	})
+	board = b
+	addNode(board, "node-1", 8)
+	addJob(board, "a", 1, 9)
+	addJob(board, "b", 1, 5)
+	addJob(board, "c", 1, 1)
+	var out, errOut bytes.Buffer
+
+	placed, err := scheduleOnce(testConfig(srv.URL), &out, &errOut)
+
+	if err != nil || placed != 2 {
+		t.Errorf("expected b and c placed, got %d, %v", placed, err)
+	}
+}

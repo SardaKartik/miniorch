@@ -448,3 +448,27 @@ func TestScheduleAssignmentsAreInPriorityOrder(t *testing.T) {
 		t.Errorf("got %v", order)
 	}
 }
+
+// ---------------------------------------------------------------------------
+// Versions: the decision remembers which version of the job it was based on.
+// ---------------------------------------------------------------------------
+
+// TestAssignmentCarriesTheJobsVersion: each decision is stamped with the version
+// of the job it was made from, so the writer can send it back to the board.
+func TestAssignmentCarriesTheJobsVersion(t *testing.T) {
+	a := pending("a", 1, 0)
+	a.Version = 3
+	b := pending("b", 1, 0)
+	b.Version = 8
+	nodes := []api.Node{node("n1", 4, "Ready")}
+
+	got := Schedule([]api.Job{a, b}, nodes)
+
+	versions := make(map[string]int)
+	for _, as := range got {
+		versions[as.Job] = as.Version
+	}
+	if versions["a"] != 3 || versions["b"] != 8 {
+		t.Errorf("expected a=3 and b=8, got %v", versions)
+	}
+}

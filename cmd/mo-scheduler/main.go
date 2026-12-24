@@ -35,6 +35,20 @@ var client = &http.Client{Timeout: 10 * time.Second}
 // problem: we just skip it.
 var errJobGone = errors.New("the job no longer exists")
 
+// errJobChanged is returned when the server refuses our write with 409: someone
+// changed the job after we read it, so our decision is based on old information.
+// That is not a real problem either: we skip the job, and the next round reads
+// the new version of the board and decides again.
+var errJobChanged = errors.New("the job changed since it was read")
+
+// statusUpdate is the body we send to PUT /jobs/<name>/status: the status we want
+// to write, plus the version of the job we based our decision on. The embedded
+// api.JobStatus keeps the JSON flat ("phase", "node" and "version" side by side).
+type statusUpdate struct {
+	api.JobStatus
+	Version int `json:"version"`
+}
+
 // config holds the scheduler's settings, read from the command line.
 type config struct {
 	server   string        // the mo-server address
@@ -83,11 +97,17 @@ func listNodes(cfg config) ([]api.Node, error) {
 
 // assign writes one decision to the board. It marks the job Scheduled and sets
 // the node (PUT /jobs/<name>/status).
+//
+// It sends the version the decision was based on. If the job has changed since
+// (the server answers 409), nothing is written and errJobChanged is returned.
 func assign(cfg config, a scheduler.Assignment) error {
-	// 1. The status we want to write. We send ONLY the status: the spec belongs
-	//    to the user and is never touched.
-	status := api.JobStatus{Phase: "Scheduled", Node: a.Node}
-	body, err := json.Marshal(status)
+	// 1. The status we want to write, and the version we looked at. We send ONLY
+	//    the status: the spec belongs to the user and is never touched.
+	update := statusUpdate{
+		JobStatus: api.JobStatus{Phase: "Scheduled", Node: a.Node},
+		Version:   a.Version,
+	}
+	body, err := json.Marshal(update)
 	if err != nil {
 		return fmt.Errorf("cannot encode the status: %w", err)
 	}
@@ -113,6 +133,8 @@ func assign(cfg config, a scheduler.Assignment) error {
 		return nil
 	case 404:
 		return errJobGone
+	case 409:
+		return errJobChanged
 	default:
 		reply, _ := io.ReadAll(resp.Body)
 		return fmt.Errorf("unexpected reply from server: %d %s", resp.StatusCode, reply)
@@ -147,6 +169,10 @@ func scheduleOnce(cfg config, stdout, stderr io.Writer) (int, error) {
 		case errors.Is(err, errJobGone):
 			// Deleted since we looked at the board: nothing to do.
 			fmt.Fprintf(stderr, "warning: job %q was deleted, skipping it\n", a.Job)
+		case errors.Is(err, errJobChanged):
+			// Changed since we looked: our decision is out of date. Skip it. The
+			// next round reads the board again and decides with fresh information.
+			fmt.Fprintf(stderr, "warning: job %q changed since it was read, will look again next round\n", a.Job)
 		default:
 			// One failed write must not stop the others.
 			fmt.Fprintf(stderr, "warning: cannot schedule job %q: %v\n", a.Job, err)

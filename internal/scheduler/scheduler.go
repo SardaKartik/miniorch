@@ -18,6 +18,11 @@ import (
 type Assignment struct {
 	Job  string // the job's name
 	Node string // the node's name
+
+	// Version is the job's version at the moment the scheduler looked at it. The
+	// program that writes the decision sends it back, so the board can refuse the
+	// write if the job has changed since (the decision is then out of date).
+	Version int
 }
 
 // freeGPUs works out, for every Ready node, how many GPUs nobody is using.
@@ -129,7 +134,7 @@ func Schedule(jobs []api.Job, nodes []api.Node) []Assignment {
 		// scratch pad for this call: the board is NOT touched here, and nothing
 		// is remembered afterwards.
 		free[node] -= job.Spec.GPUs
-		assignments = append(assignments, Assignment{Job: job.Name, Node: node})
+		assignments = append(assignments, Assignment{Job: job.Name, Node: node, Version: job.Version})
 	}
 	// The decisions are only returned. Writing them to the board is the job of
 	// cmd/mo-scheduler (the "hands").
