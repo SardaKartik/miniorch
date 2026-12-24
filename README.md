@@ -252,7 +252,10 @@ make smoke    # live end-to-end checks with curl (start mo-server first; Windows
   scheduler program (including a job that changes between its read and its write). Most of
   these start a real throwaway server.
 - Tests are checked by breaking the code on purpose and confirming a test fails.
-- `make smoke` sends real HTTP requests to a running server and cleans up after itself.
+- `make smoke` sends real HTTP requests to a running server and cleans up after itself. It
+  also checks version numbers (a stale write gets `409`) and builds and starts the real
+  `mo-scheduler` for a few seconds to see it place a job. It skips the scheduler part if
+  the board already holds `Pending` jobs of your own, so it never moves them.
 
 ## Project layout
 

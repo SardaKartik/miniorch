@@ -10,6 +10,13 @@
 #
 # Everything it creates is named "smoke-..." and is deleted again at the end, so
 # it will not touch your own jobs and nodes.
+#
+# Besides the HTTP routes it also checks:
+#   - version numbers: the version a write carries, and the 409 for a stale one
+#   - the real mo-scheduler program: it is built, started for a few seconds, and
+#     must give a waiting job a node. This part is skipped (with a message) if Go
+#     is not installed, or if the board already holds Pending jobs of your own,
+#     because a running scheduler would place those too.
 
 param(
     [string]$BaseUrl = "http://localhost:8000"
@@ -104,9 +111,41 @@ $nodeDown  = New-BodyFile "node-down.json"  '{"phase":"NotReady"}'
 $nodeUp    = New-BodyFile "node-up.json"    '{"phase":"Ready"}'
 $nodeTypo  = New-BodyFile "node-typo.json"  '{"phase":"Dead"}'
 
+# Bodies for the version checks. The version job asks for 999 GPUs so that no
+# scheduler (yours, or the one this script starts) can ever place it and change its
+# version behind our back. The form claims "version":99 on purpose: it must be ignored.
+$verJob    = New-BodyFile "ver-job.json"    '{"name":"smoke-ver-job","version":99,"spec":{"image":"pytorch","gpus":999,"priority":1}}'
+$verNone   = New-BodyFile "ver-none.json"   '{"phase":"Scheduled","node":"smoke-node-b"}'
+$verOne    = New-BodyFile "ver-one.json"    '{"phase":"Running","node":"smoke-node-b","version":1}'
+$verTwo    = New-BodyFile "ver-two.json"    '{"phase":"Running","node":"smoke-node-b","version":2}'
+$verZero   = New-BodyFile "ver-zero.json"   '{"phase":"Pending","version":0}'
+$verNeg    = New-BodyFile "ver-neg.json"    '{"phase":"Running","version":-1}'
+$verText   = New-BodyFile "ver-text.json"   '{"phase":"Running","version":"two"}'
+$nodeVer   = New-BodyFile "node-ver.json"   '{"name":"smoke-node-ver","spec":{"gpus":2}}'
+$nodeDownV1 = New-BodyFile "node-down-v1.json" '{"phase":"NotReady","version":1}'
+$nodeDownV2 = New-BodyFile "node-down-v2.json" '{"phase":"NotReady","version":2}'
+
+# Bodies for the scheduler check. The odd GPU numbers (37 and 1000) make sure that
+# only our own smoke node can take the job, never one of your real nodes.
+$schedNode = New-BodyFile "sched-node.json" '{"name":"smoke-node-sched","spec":{"gpus":37}}'
+$schedJob  = New-BodyFile "sched-job.json"  '{"name":"smoke-sched-job","spec":{"image":"pytorch","gpus":37,"priority":5}}'
+$schedBig  = New-BodyFile "sched-big.json"  '{"name":"smoke-sched-big","spec":{"image":"pytorch","gpus":1000,"priority":1}}'
+
 # Remove leftovers from an earlier run that was interrupted.
-foreach ($n in "smoke-node-a", "smoke-node-b", "smoke-node-cpu") { Send "DELETE" "/nodes/$n" $null | Out-Null }
-Send "DELETE" "/jobs/smoke-job" $null | Out-Null
+foreach ($n in "smoke-node-a", "smoke-node-b", "smoke-node-cpu", "smoke-node-ver", "smoke-node-sched") { Send "DELETE" "/nodes/$n" $null | Out-Null }
+foreach ($j in "smoke-job", "smoke-ver-job", "smoke-sched-job", "smoke-sched-big") { Send "DELETE" "/jobs/$j" $null | Out-Null }
+
+# Keep asking for a path until its reply contains some text, or give up after a
+# number of seconds. Used to wait for the scheduler, which works on a timer.
+function Wait-For($path, $text, $seconds) {
+    $deadline = (Get-Date).AddSeconds($seconds)
+    while ((Get-Date) -lt $deadline) {
+        $r = Send "GET" $path $null
+        if ($r.Body.Contains($text)) { return $r }
+        Start-Sleep -Milliseconds 250
+    }
+    return (Send "GET" $path $null)
+}
 
 Write-Host ""
 Write-Host ("Testing " + $BaseUrl) -ForegroundColor Cyan
@@ -202,6 +241,90 @@ Check "POST /nodes/smoke-nope/heartbeat (unknown node) -> 404" (Send "POST" "/no
 Check "  it did not create the node"                          (Send "GET" "/nodes/smoke-nope" $null) 404
 Check "GET /nodes/smoke-node-b/heartbeat (wrong method) -> 405" (Send "GET" "/nodes/smoke-node-b/heartbeat" $null) 405
 
+# --- Version numbers ---------------------------------------------------------
+# Every job and node has a version: 1 when created, +1 on every change. A status
+# update may carry the version the caller read; if the note has moved on, the
+# server answers 409 and changes nothing. 0 or no version means "do not check".
+Write-Host ""
+Write-Host "Version numbers: jobs" -ForegroundColor Cyan
+Check "POST /jobs (form says version 99) -> 201, version is 1 anyway" (Send "POST" "/jobs" $verJob) 201 '"version":1}' '"version":99'
+Check "PUT status without a version -> 200, version 2"          (Send "PUT" "/jobs/smoke-ver-job/status" $verNone) 200 '"version":2}'
+Check "GET shows version 2"                                     (Send "GET" "/jobs/smoke-ver-job" $null) 200 '"version":2}'
+Check "PUT status with the OLD version 1 -> 409"                (Send "PUT" "/jobs/smoke-ver-job/status" $verOne) 409 "changed since you read it"
+Check "  the refused update changed nothing (still version 2)"  (Send "GET" "/jobs/smoke-ver-job" $null) 200 '"version":2}' "Running"
+Check "PUT status with the current version 2 -> 200, version 3" (Send "PUT" "/jobs/smoke-ver-job/status" $verTwo) 200 '"version":3}'
+Check "PUT status with version 0 (do not check) -> 200, version 4" (Send "PUT" "/jobs/smoke-ver-job/status" $verZero) 200 '"version":4}'
+Check "PUT status with a negative version -> 400"               (Send "PUT" "/jobs/smoke-ver-job/status" $verNeg) 400 "must not be negative"
+Check "PUT status with a text version -> 400"                   (Send "PUT" "/jobs/smoke-ver-job/status" $verText) 400 "invalid JSON"
+Check "  refused updates left the version at 4"                 (Send "GET" "/jobs/smoke-ver-job" $null) 200 '"version":4}'
+Check "PUT status with a version on a missing job -> 404, not 409" (Send "PUT" "/jobs/smoke-nope/status" $verTwo) 404 "job not found"
+Check "GET /jobs lists the version too"                         (Send "GET" "/jobs" $null) 200 '"version":4}'
+
+Write-Host ""
+Write-Host "Version numbers: nodes" -ForegroundColor Cyan
+Check "POST /nodes -> 201, version 1"                           (Send "POST" "/nodes" $nodeVer) 201 '"version":1}'
+Check "a heartbeat is a change: version 2"                     (Send "POST" "/nodes/smoke-node-ver/heartbeat" $null) 200 '"version":2}'
+Check "PUT node status with the OLD version 1 -> 409"           (Send "PUT" "/nodes/smoke-node-ver/status" $nodeDownV1) 409 "changed since you read it"
+Check "  the node was not marked NotReady"                      (Send "GET" "/nodes/smoke-node-ver" $null) 200 '"version":2}' "NotReady"
+Check "PUT node status with the current version 2 -> 200, version 3" (Send "PUT" "/nodes/smoke-node-ver/status" $nodeDownV2) 200 '"version":3}'
+Check "PUT node status without a version -> 200, version 4"     (Send "PUT" "/nodes/smoke-node-ver/status" $nodeUp) 200 '"version":4}'
+
+# --- The scheduler, for real -------------------------------------------------
+# The scheduler is a separate program. We build it, start it for a few seconds
+# against this server, and check that it gives a waiting job a node.
+Write-Host ""
+Write-Host "Scheduler (the real mo-scheduler program)" -ForegroundColor Cyan
+
+$goCmd = Get-Command go -ErrorAction SilentlyContinue
+$others = @()
+$boardJobs = Send "GET" "/jobs" $null
+if ($boardJobs.Body) {
+    $others = @(($boardJobs.Body | ConvertFrom-Json) | Where-Object {
+        $_.status.phase -eq "Pending" -and -not $_.status.node -and $_.name -notlike "smoke-*"
+    })
+}
+
+if (-not $goCmd) {
+    Write-Host "SKIP  Go is not installed, so the scheduler cannot be built" -ForegroundColor Yellow
+} elseif ($others.Count -gt 0) {
+    Write-Host ("SKIP  the board has " + $others.Count + " Pending job(s) of your own; a running scheduler would place them too") -ForegroundColor Yellow
+} else {
+    $repoRoot  = Split-Path -Parent $PSScriptRoot
+    $schedExe  = Join-Path $tmp "mo-scheduler.exe"
+    $schedOut  = Join-Path $tmp "scheduler-out.txt"
+    $schedErr  = Join-Path $tmp "scheduler-err.txt"
+
+    Push-Location $repoRoot
+    & go build -o $schedExe ./cmd/mo-scheduler
+    $built = ($LASTEXITCODE -eq 0)
+    Pop-Location
+    Assert "go build ./cmd/mo-scheduler" $built
+
+    if ($built) {
+        Check "register a 37-GPU node for the scheduler to use"      (Send "POST" "/nodes" $schedNode) 201 '"phase":"Ready"'
+        Check "create a job that needs 37 GPUs"                       (Send "POST" "/jobs" $schedJob) 201 '"phase":"Pending"'
+        Check "create a job that needs 1000 GPUs (fits nowhere)"      (Send "POST" "/jobs" $schedBig) 201 '"phase":"Pending"'
+
+        $proc = Start-Process -FilePath $schedExe -ArgumentList @("--server", $BaseUrl, "--interval", "500ms") `
+            -PassThru -WindowStyle Hidden -RedirectStandardOutput $schedOut -RedirectStandardError $schedErr
+        try {
+            $placed = Wait-For "/jobs/smoke-sched-job" '"phase":"Scheduled"' 10
+            Check "the scheduler gave the job our node"               $placed 200 '"node":"smoke-node-sched"'
+            Check "  placing it was one change: version 2"            (Send "GET" "/jobs/smoke-sched-job" $null) 200 '"version":2}'
+
+            Start-Sleep -Milliseconds 1500
+            Check "  the scheduler leaves a placed job alone (still version 2)" (Send "GET" "/jobs/smoke-sched-job" $null) 200 '"version":2}'
+            Check "a job that fits nowhere stays Pending, with no node"          (Send "GET" "/jobs/smoke-sched-big" $null) 200 '"phase":"Pending"' '"node"'
+        } finally {
+            Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+        }
+
+        $schedText = ""
+        if (Test-Path $schedOut) { $schedText = [string](Get-Content $schedOut -Raw) }
+        Assert "the scheduler printed that it placed the job" ($schedText.Contains('scheduled job "smoke-sched-job" on node "smoke-node-sched"'))
+    }
+}
+
 # --- Jobs: delete ------------------------------------------------------------
 Write-Host ""
 Write-Host "Jobs: delete" -ForegroundColor Cyan
@@ -209,8 +332,8 @@ Check "DELETE /jobs/smoke-job -> 204"                       (Send "DELETE" "/job
 Check "DELETE /jobs/smoke-job (again) -> 404"               (Send "DELETE" "/jobs/smoke-job" $null) 404 "job not found"
 
 # --- Clean up what is left ---------------------------------------------------
-Send "DELETE" "/nodes/smoke-node-b" $null | Out-Null
-Send "DELETE" "/nodes/smoke-node-cpu" $null | Out-Null
+foreach ($n in "smoke-node-b", "smoke-node-cpu", "smoke-node-ver", "smoke-node-sched") { Send "DELETE" "/nodes/$n" $null | Out-Null }
+foreach ($j in "smoke-ver-job", "smoke-sched-job", "smoke-sched-big") { Send "DELETE" "/jobs/$j" $null | Out-Null }
 Remove-Item -Recurse -Force $tmp
 
 # --- Result ------------------------------------------------------------------
