@@ -14,6 +14,7 @@ package server
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -426,16 +427,17 @@ func TestUpdateJobStatus(t *testing.T) {
 	h := newTestServer()
 	do(t, h, "POST", "/jobs", validJob)
 
-	// The scheduler's kind of update: pick a node and move the job along.
-	rec := do(t, h, "PUT", "/jobs/train-demo/status", `{"phase":"Running","node":"node-1"}`)
+	// The scheduler's kind of update: pick a node and move the job to Scheduled.
+	// (A new job cannot jump straight to Running: it must be scheduled first.)
+	rec := do(t, h, "PUT", "/jobs/train-demo/status", `{"phase":"Scheduled","node":"node-1"}`)
 	expectStatus(t, rec, 200)
 
 	var got api.Job
 	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
 		t.Fatalf("reply is not valid JSON: %v", err)
 	}
-	if got.Status.Phase != "Running" || got.Status.Node != "node-1" {
-		t.Errorf("expected Running on node-1, got %+v", got.Status)
+	if got.Status.Phase != "Scheduled" || got.Status.Node != "node-1" {
+		t.Errorf("expected Scheduled on node-1, got %+v", got.Status)
 	}
 	// The spec from validJob must be exactly as it was.
 	if got.Spec.Image != "pytorch" || got.Spec.GPUs != 1 || got.Spec.Priority != 10 {
@@ -445,20 +447,38 @@ func TestUpdateJobStatus(t *testing.T) {
 	// The change is really saved, not just echoed back.
 	var saved api.Job
 	json.Unmarshal(do(t, h, "GET", "/jobs/train-demo", "").Body.Bytes(), &saved)
-	if saved.Status.Phase != "Running" || saved.Status.Node != "node-1" {
+	if saved.Status.Phase != "Scheduled" || saved.Status.Node != "node-1" {
 		t.Errorf("the saved job must show the update, got %+v", saved.Status)
 	}
 }
 
-// TestUpdateJobStatusEveryPhase: each allowed phase is accepted.
-func TestUpdateJobStatusEveryPhase(t *testing.T) {
-	h := newTestServer()
-	do(t, h, "POST", "/jobs", validJob)
+// statusBody builds a correct PUT body for a phase: Pending has no node, every
+// other phase names node-1 (the rules require this).
+func statusBody(phase string) string {
+	if phase == "Pending" {
+		return `{"phase":"Pending"}`
+	}
+	return `{"phase":"` + phase + `","node":"node-1"}`
+}
 
-	for _, phase := range []string{"Pending", "Scheduled", "Running", "Succeeded", "Failed"} {
-		t.Run(phase, func(t *testing.T) {
-			rec := do(t, h, "PUT", "/jobs/train-demo/status", `{"phase":"`+phase+`"}`)
-			expectStatus(t, rec, 200)
+// TestUpdateJobStatusEveryPhase: every phase is accepted, when it is reached the
+// legal way. One job walks to Succeeded, another walks to Failed. (Phases are
+// only accepted in order, so each step must follow the one before.)
+func TestUpdateJobStatusEveryPhase(t *testing.T) {
+	paths := map[string][]string{
+		"to Succeeded": {"Pending", "Scheduled", "Running", "Succeeded"},
+		"to Failed":    {"Pending", "Scheduled", "Running", "Failed"},
+	}
+
+	for name, steps := range paths {
+		t.Run(name, func(t *testing.T) {
+			h := newTestServer()
+			do(t, h, "POST", "/jobs", validJob)
+
+			for _, phase := range steps {
+				rec := do(t, h, "PUT", "/jobs/train-demo/status", statusBody(phase))
+				expectStatus(t, rec, 200)
+			}
 		})
 	}
 }
@@ -602,7 +622,8 @@ func TestUpdateNodeStatusLeavesJobsAlone(t *testing.T) {
 	h := newTestServer()
 	do(t, h, "POST", "/nodes", validNode)
 	do(t, h, "POST", "/jobs", validJob)
-	do(t, h, "PUT", "/jobs/train-demo/status", `{"phase":"Running","node":"node-1"}`)
+	do(t, h, "PUT", "/jobs/train-demo/status", statusBody("Scheduled"))
+	do(t, h, "PUT", "/jobs/train-demo/status", statusBody("Running"))
 
 	expectStatus(t, do(t, h, "PUT", "/nodes/node-1/status", `{"phase":"NotReady"}`), 200)
 
@@ -620,7 +641,9 @@ func TestUpdateStatusRoutesAreSeparate(t *testing.T) {
 	do(t, h, "POST", "/jobs", `{"name":"same","spec":{"image":"x"}}`)
 	do(t, h, "POST", "/nodes", `{"name":"same","spec":{"gpus":1}}`)
 
-	do(t, h, "PUT", "/jobs/same/status", `{"phase":"Failed"}`)
+	// The update must really happen (200), otherwise "the node is untouched" below
+	// would be true for the wrong reason.
+	expectStatus(t, do(t, h, "PUT", "/jobs/same/status", statusBody("Scheduled")), 200)
 
 	var node api.Node
 	json.Unmarshal(do(t, h, "GET", "/nodes/same", "").Body.Bytes(), &node)
@@ -636,7 +659,7 @@ func TestUpdateStatusSpecInBodyIsIgnored(t *testing.T) {
 	do(t, h, "POST", "/jobs", validJob)
 
 	rec := do(t, h, "PUT", "/jobs/train-demo/status",
-		`{"phase":"Running","spec":{"image":"evil","gpus":99}}`)
+		`{"phase":"Scheduled","node":"node-1","spec":{"image":"evil","gpus":99}}`)
 	expectStatus(t, rec, 200)
 
 	var job api.Job
@@ -658,6 +681,8 @@ func TestUpdateErrorRepliesWriteStatusOnce(t *testing.T) {
 		{"job missing", "/jobs/nope/status", `{"phase":"Running"}`, 404},
 		{"job bad JSON", "/jobs/train-demo/status", `{oops`, 400},
 		{"job bad phase", "/jobs/train-demo/status", `{"phase":"Runing"}`, 400},
+		{"job illegal move", "/jobs/train-demo/status", `{"phase":"Running","node":"node-1"}`, 422},
+		{"job stale version", "/jobs/train-demo/status", `{"phase":"Scheduled","node":"node-1","version":9}`, 409},
 		{"node missing", "/nodes/nope/status", `{"phase":"Ready"}`, 404},
 		{"node bad JSON", "/nodes/node-1/status", `{oops`, 400},
 		{"node bad phase", "/nodes/node-1/status", `{"phase":"Dead"}`, 400},
@@ -1006,7 +1031,7 @@ func TestRejectedUpdateDoesNotRaiseVersion(t *testing.T) {
 func TestListJobsShowsVersions(t *testing.T) {
 	h := newTestServer()
 	do(t, h, "POST", "/jobs", validJob)
-	do(t, h, "PUT", "/jobs/train-demo/status", `{"phase":"Running","node":"node-1"}`)
+	do(t, h, "PUT", "/jobs/train-demo/status", `{"phase":"Scheduled","node":"node-1"}`)
 
 	rec := do(t, h, "GET", "/jobs", "")
 
@@ -1135,11 +1160,16 @@ func TestJobUpdateWithoutVersionStillWorks(t *testing.T) {
 func TestJobUpdateWithVersionZeroSkipsTheCheck(t *testing.T) {
 	h := newTestServer()
 	do(t, h, "POST", "/jobs", validJob)
-	do(t, h, "PUT", "/jobs/train-demo/status", `{"phase":"Running","node":"node-1"}`) // version 2
+	// Without a real first update the test would pass for the wrong reason
+	// (Pending -> Pending is allowed too), so it must succeed here.
+	expectStatus(t, do(t, h, "PUT", "/jobs/train-demo/status", `{"phase":"Scheduled","node":"node-1"}`), 200) // version 2
 
 	rec := do(t, h, "PUT", "/jobs/train-demo/status", `{"phase":"Pending","version":0}`)
 
 	expectStatus(t, rec, 200)
+	if job := decodeJob(t, rec); job.Version != 3 || job.Status.Phase != "Pending" {
+		t.Errorf("expected Pending at version 3, got %+v", job)
+	}
 }
 
 // TestJobUpdateWithNegativeVersionIsRejected: a negative number is nonsense. It is
@@ -1209,7 +1239,7 @@ func TestJobUpdateKeepsTheSpecWhenVersionIsSent(t *testing.T) {
 	h := newTestServer()
 	do(t, h, "POST", "/jobs", `{"name":"j","spec":{"image":"img","gpus":2,"priority":7}}`)
 
-	rec := do(t, h, "PUT", "/jobs/j/status", `{"phase":"Running","node":"n","version":1}`)
+	rec := do(t, h, "PUT", "/jobs/j/status", `{"phase":"Scheduled","node":"n","version":1}`)
 
 	expectStatus(t, rec, 200)
 	job := decodeJob(t, rec)
@@ -1293,5 +1323,289 @@ func TestNodeUpdateWithVersionKeepsTheHeartbeatTime(t *testing.T) {
 	expectStatus(t, rec, 200)
 	if node := getNodeBody(t, h, "node-1"); !node.Status.LastHeartbeat.Equal(moment(10, 0)) {
 		t.Errorf("last-seen time must stay 10:00, got %v", node.Status.LastHeartbeat)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Phase rules through the API: a move the job's life does not allow is refused
+// with 422 and the reason, and changes nothing.
+//
+//	Pending   -> Scheduled              the scheduler
+//	Scheduled -> Running                the agent
+//	Scheduled -> Pending                the controller (the node died before the start)
+//	Running   -> Succeeded or Failed    the agent
+//	Running   -> Pending                the controller (the node died while running)
+//	Succeeded, Failed                   the end
+// ---------------------------------------------------------------------------
+
+// moveTo walks the job "train-demo" through the given phases, one after the other.
+// Every step must be accepted, so a test can say "a job that is already Running"
+// in one line.
+func moveTo(t *testing.T, h http.Handler, phases ...string) {
+	t.Helper()
+	for _, phase := range phases {
+		expectStatus(t, do(t, h, "PUT", "/jobs/train-demo/status", statusBody(phase)), 200)
+	}
+}
+
+// currentJob reads "train-demo" back from the board.
+func currentJob(t *testing.T, h http.Handler) api.Job {
+	t.Helper()
+	return decodeJob(t, do(t, h, "GET", "/jobs/train-demo", ""))
+}
+
+// TestIllegalMoveGets422: a new job cannot jump from Pending straight to Running
+// (the scheduler has not chosen a node). The reply is 422 with a JSON error that
+// names the move, and the job is left exactly as it was.
+func TestIllegalMoveGets422(t *testing.T) {
+	h := newTestServer()
+	do(t, h, "POST", "/jobs", validJob)
+
+	rec := do(t, h, "PUT", "/jobs/train-demo/status", `{"phase":"Running","node":"node-1"}`)
+
+	expectStatus(t, rec, 422)
+	var reply map[string]string
+	if err := json.Unmarshal(rec.Body.Bytes(), &reply); err != nil {
+		t.Fatalf("the error must be JSON, got %s", rec.Body.String())
+	}
+	if !strings.Contains(reply["error"], "a Pending job cannot become Running") {
+		t.Errorf("the message must name the move, got %q", reply["error"])
+	}
+	if !strings.Contains(reply["error"], "invalid phase change") {
+		t.Errorf("the message must say what kind of error it is, got %q", reply["error"])
+	}
+	if job := currentJob(t, h); job.Status.Phase != "Pending" || job.Status.Node != "" || job.Version != 1 {
+		t.Errorf("a refused move must change nothing, got %+v", job)
+	}
+}
+
+// TestFinishedJobCannotRestart: Succeeded is the end. Asking for any other phase is
+// refused and the job keeps its result.
+func TestFinishedJobCannotRestart(t *testing.T) {
+	h := newTestServer()
+	do(t, h, "POST", "/jobs", validJob)
+	moveTo(t, h, "Scheduled", "Running", "Succeeded") // version 4
+
+	for _, phase := range []string{"Pending", "Scheduled", "Running", "Failed"} {
+		rec := do(t, h, "PUT", "/jobs/train-demo/status", statusBody(phase))
+
+		expectStatus(t, rec, 422)
+		if !strings.Contains(rec.Body.String(), "a Succeeded job cannot become "+phase) {
+			t.Errorf("Succeeded -> %s: expected the move in the message, got %s", phase, rec.Body.String())
+		}
+	}
+	if job := currentJob(t, h); job.Status.Phase != "Succeeded" || job.Version != 4 {
+		t.Errorf("the finished job must be untouched, got %+v", job)
+	}
+}
+
+// TestFailedJobCannotRestart: Failed is the end too (a retry would be a new job).
+func TestFailedJobCannotRestart(t *testing.T) {
+	h := newTestServer()
+	do(t, h, "POST", "/jobs", validJob)
+	moveTo(t, h, "Scheduled", "Running", "Failed")
+
+	rec := do(t, h, "PUT", "/jobs/train-demo/status", statusBody("Pending"))
+
+	expectStatus(t, rec, 422)
+	if job := currentJob(t, h); job.Status.Phase != "Failed" {
+		t.Errorf("the failed job must stay Failed, got %+v", job)
+	}
+}
+
+// TestPhaseThatNeedsANodeWithoutOneGets422: Scheduled, Running, Succeeded and Failed
+// all belong to a node, so a status with no node is refused.
+func TestPhaseThatNeedsANodeWithoutOneGets422(t *testing.T) {
+	steps := []struct {
+		name  string
+		setUp []string // phases to reach first
+		body  string
+	}{
+		{"Scheduled with no node", nil, `{"phase":"Scheduled"}`},
+		{"Running with no node", []string{"Scheduled"}, `{"phase":"Running"}`},
+		{"Succeeded with no node", []string{"Scheduled", "Running"}, `{"phase":"Succeeded"}`},
+		{"Failed with no node", []string{"Scheduled", "Running"}, `{"phase":"Failed"}`},
+	}
+	for _, c := range steps {
+		t.Run(c.name, func(t *testing.T) {
+			h := newTestServer()
+			do(t, h, "POST", "/jobs", validJob)
+			moveTo(t, h, c.setUp...)
+			before := currentJob(t, h)
+
+			rec := do(t, h, "PUT", "/jobs/train-demo/status", c.body)
+
+			expectStatus(t, rec, 422)
+			if !strings.Contains(rec.Body.String(), "must name its node") {
+				t.Errorf("expected 'must name its node', got %s", rec.Body.String())
+			}
+			if after := currentJob(t, h); after != before {
+				t.Errorf("a refused update must change nothing: before %+v, after %+v", before, after)
+			}
+		})
+	}
+}
+
+// TestPendingWithANodeGets422: a job that is waiting has no node yet.
+func TestPendingWithANodeGets422(t *testing.T) {
+	h := newTestServer()
+	do(t, h, "POST", "/jobs", validJob)
+	moveTo(t, h, "Scheduled")
+
+	rec := do(t, h, "PUT", "/jobs/train-demo/status", `{"phase":"Pending","node":"node-1"}`)
+
+	expectStatus(t, rec, 422)
+	if !strings.Contains(rec.Body.String(), "has no node yet") {
+		t.Errorf("expected 'has no node yet', got %s", rec.Body.String())
+	}
+}
+
+// TestUnknownPhaseWordIsStill400: a word that is not a phase at all is a malformed
+// request (400). It is judged BEFORE the rules, so even on a finished job it is not
+// reported as an illegal move (422).
+func TestUnknownPhaseWordIsStill400(t *testing.T) {
+	h := newTestServer()
+	do(t, h, "POST", "/jobs", validJob)
+	moveTo(t, h, "Scheduled", "Running", "Succeeded")
+
+	rec := do(t, h, "PUT", "/jobs/train-demo/status", `{"phase":"Runing","node":"node-1"}`)
+
+	expectStatus(t, rec, 400)
+}
+
+// TestStaleVersionIsReportedBeforeAnIllegalMove: if the caller's information is out
+// of date the answer is 409 ("read again"), not 422. A 409 makes the scheduler skip
+// and retry; a 422 must never be retried.
+func TestStaleVersionIsReportedBeforeAnIllegalMove(t *testing.T) {
+	h := newTestServer()
+	do(t, h, "POST", "/jobs", validJob)
+
+	rec := do(t, h, "PUT", "/jobs/train-demo/status", `{"phase":"Succeeded","node":"node-1","version":9}`)
+
+	expectStatus(t, rec, 409)
+}
+
+// TestCorrectVersionDoesNotRescueAnIllegalMove: the version says "my information is
+// current", not "my move is allowed". An illegal move is refused even with the right
+// version.
+func TestCorrectVersionDoesNotRescueAnIllegalMove(t *testing.T) {
+	h := newTestServer()
+	do(t, h, "POST", "/jobs", validJob) // version 1
+
+	rec := do(t, h, "PUT", "/jobs/train-demo/status", `{"phase":"Running","node":"node-1","version":1}`)
+
+	expectStatus(t, rec, 422)
+}
+
+// TestIllegalMoveOnAMissingJobIs404: no such job is 404 whatever the status says.
+func TestIllegalMoveOnAMissingJobIs404(t *testing.T) {
+	h := newTestServer()
+
+	rec := do(t, h, "PUT", "/jobs/ghost/status", `{"phase":"Succeeded","node":"node-1"}`)
+
+	expectStatus(t, rec, 404)
+}
+
+// TestWholeLifeOverHTTPCarryingVersions: a careful worker's path. Each step sends the
+// version it read from the previous reply, and each reply shows the next version.
+func TestWholeLifeOverHTTPCarryingVersions(t *testing.T) {
+	h := newTestServer()
+	version := decodeJob(t, do(t, h, "POST", "/jobs", validJob)).Version // 1
+
+	for i, phase := range []string{"Scheduled", "Running", "Succeeded"} {
+		body := strings.TrimSuffix(statusBody(phase), "}") + fmt.Sprintf(`,"version":%d}`, version)
+
+		rec := do(t, h, "PUT", "/jobs/train-demo/status", body)
+
+		expectStatus(t, rec, 200)
+		job := decodeJob(t, rec)
+		if job.Status.Phase != phase || job.Version != version+1 {
+			t.Fatalf("step %d: expected %s at version %d, got %+v", i, phase, version+1, job)
+		}
+		version = job.Version
+	}
+	if version != 4 {
+		t.Errorf("expected to finish at version 4, got %d", version)
+	}
+}
+
+// TestControllerSendsAJobBackOverHTTP: the node died while the job was Running. The
+// controller PUTs just {"phase":"Pending"}: the old node disappears by itself (the
+// whole status is replaced) and the job can be given to another node.
+func TestControllerSendsAJobBackOverHTTP(t *testing.T) {
+	h := newTestServer()
+	do(t, h, "POST", "/jobs", validJob)
+	moveTo(t, h, "Scheduled", "Running") // version 3, on node-1
+
+	back := do(t, h, "PUT", "/jobs/train-demo/status", `{"phase":"Pending","version":3}`)
+
+	expectStatus(t, back, 200)
+	if strings.Contains(back.Body.String(), `"node"`) {
+		t.Errorf("the old node must be gone, got %s", back.Body.String())
+	}
+	again := do(t, h, "PUT", "/jobs/train-demo/status", `{"phase":"Scheduled","node":"node-2","version":4}`)
+	expectStatus(t, again, 200)
+	if job := decodeJob(t, again); job.Status.Node != "node-2" || job.Version != 5 {
+		t.Errorf("the job should be on node-2 at version 5, got %+v", job)
+	}
+}
+
+// TestSamePhaseWriteIsAccepted: writing the phase the job already has is fine, so a
+// repeated write (a retry) is harmless. It still counts as a change.
+func TestSamePhaseWriteIsAccepted(t *testing.T) {
+	h := newTestServer()
+	do(t, h, "POST", "/jobs", validJob)
+	moveTo(t, h, "Scheduled", "Running") // version 3
+
+	rec := do(t, h, "PUT", "/jobs/train-demo/status", statusBody("Running"))
+
+	expectStatus(t, rec, 200)
+	if job := decodeJob(t, rec); job.Version != 4 {
+		t.Errorf("a repeated write is still a change: expected version 4, got %d", job.Version)
+	}
+}
+
+// TestAgentAndControllerCollideOverHTTP: a Scheduled job. The agent (-> Running) and
+// the controller (-> Pending) both read version 2 and both write. Both moves are
+// legal, so the version decides: the first gets 200, the second gets 409, and the
+// job ends as the winner left it.
+func TestAgentAndControllerCollideOverHTTP(t *testing.T) {
+	h := newTestServer()
+	do(t, h, "POST", "/jobs", validJob)
+	moveTo(t, h, "Scheduled") // version 2: both writers read this
+
+	agent := do(t, h, "PUT", "/jobs/train-demo/status", `{"phase":"Running","node":"node-1","version":2}`)
+	controller := do(t, h, "PUT", "/jobs/train-demo/status", `{"phase":"Pending","version":2}`)
+
+	expectStatus(t, agent, 200)
+	expectStatus(t, controller, 409)
+	if job := currentJob(t, h); job.Status.Phase != "Running" || job.Version != 3 {
+		t.Errorf("the agent won, so the job must be Running at version 3, got %+v", job)
+	}
+}
+
+// TestRefusedMoveDoesNotAffectOtherJobs: one job being refused leaves every other
+// job alone.
+func TestRefusedMoveDoesNotAffectOtherJobs(t *testing.T) {
+	h := newTestServer()
+	do(t, h, "POST", "/jobs", validJob)
+	do(t, h, "POST", "/jobs", `{"name":"other","spec":{"image":"x"}}`)
+
+	expectStatus(t, do(t, h, "PUT", "/jobs/train-demo/status", `{"phase":"Running","node":"node-1"}`), 422)
+
+	other := decodeJob(t, do(t, h, "GET", "/jobs/other", ""))
+	if other.Status.Phase != "Pending" || other.Version != 1 {
+		t.Errorf("the other job must be untouched, got %+v", other)
+	}
+}
+
+// TestNodeStatusHasNoPhaseRules: only jobs follow the map. A node can go NotReady
+// and back to Ready as often as it likes.
+func TestNodeStatusHasNoPhaseRules(t *testing.T) {
+	h := newTestServer()
+	do(t, h, "POST", "/nodes", validNode)
+
+	for _, phase := range []string{"NotReady", "Ready", "NotReady", "NotReady", "Ready"} {
+		expectStatus(t, do(t, h, "PUT", "/nodes/node-1/status", `{"phase":"`+phase+`"}`), 200)
 	}
 }

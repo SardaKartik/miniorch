@@ -37,6 +37,7 @@ It aims to handle two kinds of workloads:
 | Agent `mo-agent`: registers a node, sends heartbeats, retries until the server is up, re-registers if the server forgets it | done |
 | Scheduler `mo-scheduler`: gives each `Pending` job a node with enough free GPUs (best fit, highest priority first) | done |
 | Version numbers: every job and node has a `version`; a write based on old information is refused with `409` | done (the scheduler uses it; the agent will when it runs jobs) |
+| Job phase rules: a job may only move along the legal path (`Pending` -> `Scheduled` -> `Running` -> `Succeeded` / `Failed`); anything else is refused with `422` | done (who makes each move is a convention for now) |
 | Agent runs the jobs given to it and reports `Running` / `Succeeded` / `Failed` | next |
 | Controller (silent node becomes `NotReady`, its jobs go back to `Pending`) | planned |
 | Persistent store, watch, job queue and priorities | planned |
@@ -131,7 +132,7 @@ job or node always starts at version 1).
 | `GET /jobs` | List jobs, sorted by name | 200 |
 | `GET /jobs/{name}` | Get one job | 200, 404 |
 | `DELETE /jobs/{name}` | Delete a job | 204, 404 |
-| `PUT /jobs/{name}/status` | Replace a job's status (spec is untouched). Optional `version` in the body: refused if the job changed since you read it | 200, 400, 404, 409 |
+| `PUT /jobs/{name}/status` | Replace a job's status (spec is untouched). The change must follow the [job phase rules](#job-phases). Optional `version` in the body: refused if the job changed since you read it | 200, 400, 404, 409, 422 |
 | `POST /nodes` | Register a node (status becomes `Ready`, last-seen time is stamped) | 201, 400, 409 |
 | `GET /nodes` | List nodes, sorted by name | 200 |
 | `GET /nodes/{name}` | Get one node | 200, 404 |
@@ -143,7 +144,61 @@ Allowed job phases: `Pending`, `Scheduled`, `Running`, `Succeeded`, `Failed`.
 Allowed node phases: `Ready`, `NotReady`. Anything else is rejected with 400 and changes
 nothing. Errors reply as `{"error": "..."}`. A status update with a negative or non-number
 `version` is also a 400. `409` on `POST` means the name already exists; `409` on a status
-update means the version is out of date (the message tells you which).
+update means the version is out of date (the message tells you which). `422` means the
+request is well-formed but the job's life does not allow it (see below).
+
+## Job phases
+
+A job moves through its life in one direction. The server refuses any other move.
+
+```
+            scheduler            agent               agent
+  Pending ───────────> Scheduled ───────> Running ───────> Succeeded  (end)
+     ▲                    │                  │  └───────> Failed     (end)
+     │   controller       │                  │
+     └────────────────────┴──────────────────┘
+        (the node died, so the job goes back to waiting)
+```
+
+| From | May go to | Who makes the move |
+|---|---|---|
+| `Pending` | `Scheduled` | the scheduler (it picks a node) |
+| `Scheduled` | `Running` | the agent on that node |
+| `Scheduled` | `Pending` | the controller (the node died before the start) |
+| `Running` | `Succeeded` or `Failed` | the agent |
+| `Running` | `Pending` | the controller (the node died while running) |
+| `Succeeded`, `Failed` | nothing: they are the end | |
+
+- **Staying in the same phase is allowed** (`Running` -> `Running`). It makes a repeated
+  write, such as a retry, harmless. It still counts as a change, so the version goes up.
+- **The node name:** `Scheduled`, `Running`, `Succeeded` and `Failed` must name their node;
+  `Pending` must not (it has none yet). Because a status update replaces the whole status,
+  sending `{"phase": "Pending"}` is enough to clear the old node.
+- **Refused moves reply `422`** with the reason, for example
+  `{"error": "invalid phase change: a Succeeded job cannot become Running"}`, and change
+  nothing, not even the version.
+- **The agent never moves a job back to `Pending`.** If it cannot run a job it reports
+  `Failed`. Only the controller, which can see that a node went silent, sends a job back.
+- Nodes have no such rules: `Ready` and `NotReady` can change both ways (a heartbeat brings a
+  `NotReady` node back).
+
+How the three answers differ, because callers react to them differently:
+
+| Reply | Meaning | What a worker does |
+|---|---|---|
+| `400` | the request is nonsense (broken JSON, a phase word that does not exist) | fix the bug |
+| `409` | out of date: the job changed since it was read | read again and decide again |
+| `422` | not allowed in the job's current state | never retry the same move |
+
+The order of the checks is: valid phase word (400), job exists (404), version still current
+(409), then the move itself (422). A stale writer is told to read again before its move is
+judged.
+
+Known limits: the server does not know who is calling, so "only the scheduler may do
+`Pending` -> `Scheduled`" is how the programs behave, not something enforced yet. A
+`Scheduled` job could also be given a different node by a second write. A `Failed` job is
+not retried: a retry limit (like a Kubernetes Job's `backoffLimit`) is a later feature, and
+would add a controller-only move `Failed` -> `Pending`.
 
 ## Version numbers
 
@@ -201,7 +256,9 @@ Three rules the design follows:
 - **Spec vs status.** The user writes the spec (what is wanted). The system writes the
   status (what is true). The control loop compares the two.
 - **One owner per field.** For example, only a heartbeat may write a node's last-seen time,
-  so marking a node `NotReady` never erases the evidence of when it was last seen.
+  so marking a node `NotReady` never erases the evidence of when it was last seen. Phase
+  changes follow the same idea: each move has one natural owner (see
+  [Job phases](#job-phases)).
 - **Write back what you read.** A worker sends the version it read, so a write based on old
   information is refused (see [Version numbers](#version-numbers)).
 
@@ -248,12 +305,13 @@ make smoke    # live end-to-end checks with curl (start mo-server first; Windows
 
 - Unit tests cover the store (including many goroutines at once, and 50 writers racing to
   change the same job with the same version: exactly one wins), the HTTP routes (including
-  `409` on a stale version), the `mo` CLI, the agent, the scheduler's decisions, and the
+  `409` on a stale version, `422` on a move the phase rules refuse), the `mo` CLI, the agent, the scheduler's decisions, and the
   scheduler program (including a job that changes between its read and its write). Most of
   these start a real throwaway server.
 - Tests are checked by breaking the code on purpose and confirming a test fails.
 - `make smoke` sends real HTTP requests to a running server and cleans up after itself. It
-  also checks version numbers (a stale write gets `409`) and builds and starts the real
+  also checks the job phase rules (an illegal move gets `422`), version numbers (a stale
+  write gets `409`) and builds and starts the real
   `mo-scheduler` for a few seconds to see it place a job. It skips the scheduler part if
   the board already holds `Pending` jobs of your own, so it never moves them.
 
@@ -292,7 +350,9 @@ Planned additions: a controller, and packages for the router and autoscaler.
 - [ ] Watch (components are notified of changes instead of polling)
 - [x] Version numbers to catch two writers changing the same object (`409` on a stale write; the scheduler uses it)
 - [ ] The agent and controller send versions too (when they start changing jobs)
-- [ ] Rules for which phase changes are allowed, and by whom
+- [x] Rules for which phase changes are allowed (`422` on an illegal move)
+- [ ] Enforce WHO may make each move (the server must first know who is calling)
+- [ ] Retry a `Failed` job a limited number of times, like a Kubernetes Job's `backoffLimit`
 
 ### Batch (Slurm / AX style)
 - [x] Job queue: jobs wait when GPUs are full (they stay `Pending` and are retried)

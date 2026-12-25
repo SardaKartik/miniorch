@@ -176,6 +176,11 @@ type jobStatusRequest struct {
 // The caller may add the version it last read. If the job has changed since,
 // the update is refused with 409 and nothing is changed, so a worker acting on
 // old information cannot overwrite a newer change.
+//
+// A job's phase must also follow the rules of its life (Pending -> Scheduled ->
+// Running -> Succeeded or Failed, with Scheduled and Running able to go back to
+// Pending when a node dies). A change the rules do not allow is refused with 422
+// and the reason, and nothing is changed. The rules live in the store.
 func (s *server) updateJobStatus(w http.ResponseWriter, r *http.Request) {
 	// 1. Read the {name} placeholder from the URL.
 	name := r.PathValue("name")
@@ -200,8 +205,9 @@ func (s *server) updateJobStatus(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 4. Ask the store to change it, passing the version the caller looked at
-	//    (0 = no check). The store decides under its lock and gives one of three
-	//    answers: done, not found, or conflict.
+	//    (0 = no check). The store decides under its lock and gives one of four
+	//    answers: done, not found, conflict (out of date), or invalid transition
+	//    (the move is not allowed).
 	job, err := s.store.UpdateJobStatusIfVersion(name, req.JobStatus, req.Version)
 	switch {
 	case errors.Is(err, store.ErrNotFound):
@@ -211,6 +217,13 @@ func (s *server) updateJobStatus(w http.ResponseWriter, r *http.Request) {
 		// Someone changed the job since the caller read it. 409 means "read it
 		// again and decide again".
 		writeError(w, 409, "job was changed since you read it; read it again and retry")
+		return
+	case errors.Is(err, store.ErrInvalidTransition):
+		// The move is not allowed (for example Succeeded -> Running). Reading the
+		// job again will not help, so this is NOT a 409 (a 409 makes the scheduler
+		// retry). 422 means "understood, but not allowed in the job's current
+		// state". The message says why.
+		writeError(w, 422, err.Error())
 		return
 	case err != nil:
 		writeError(w, 500, err.Error())

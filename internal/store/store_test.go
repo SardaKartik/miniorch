@@ -8,6 +8,7 @@ package store
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -239,8 +240,9 @@ func TestUpdateJobStatus(t *testing.T) {
 	spec := api.JobSpec{Image: "pytorch", GPUs: 2, Priority: 10}
 	s.Create(api.Job{Name: "train", Spec: spec, Status: api.JobStatus{Phase: "Pending"}})
 
-	// The scheduler's kind of update: give the job a node and a new phase.
-	want := api.JobStatus{Phase: "Running", Node: "node-1"}
+	// The scheduler's kind of update: give the job a node and move it to Scheduled
+	// (Pending -> Running directly is not allowed, the job must be scheduled first).
+	want := api.JobStatus{Phase: "Scheduled", Node: "node-1"}
 	got, found := s.UpdateJobStatus("train", want)
 
 	if !found {
@@ -287,7 +289,7 @@ func TestUpdateJobStatusChangesOnlyThatJob(t *testing.T) {
 	s.Create(api.Job{Name: "a", Status: api.JobStatus{Phase: "Pending"}})
 	s.Create(api.Job{Name: "b", Status: api.JobStatus{Phase: "Pending"}})
 
-	s.UpdateJobStatus("a", api.JobStatus{Phase: "Running", Node: "node-1"})
+	s.UpdateJobStatus("a", api.JobStatus{Phase: "Scheduled", Node: "node-1"})
 
 	b, _ := s.Get("b")
 	if b.Status.Phase != "Pending" || b.Status.Node != "" {
@@ -364,7 +366,7 @@ func TestUpdateStatusKindsAreSeparate(t *testing.T) {
 	s.Create(api.Job{Name: "same-name", Status: api.JobStatus{Phase: "Pending"}})
 	s.CreateNode(api.Node{Name: "same-name", Status: api.NodeStatus{Phase: "Ready"}})
 
-	s.UpdateJobStatus("same-name", api.JobStatus{Phase: "Running"})
+	s.UpdateJobStatus("same-name", api.JobStatus{Phase: "Scheduled", Node: "node-1"})
 
 	node, _ := s.GetNode("same-name")
 	if node.Status.Phase != "Ready" {
@@ -375,6 +377,12 @@ func TestUpdateStatusKindsAreSeparate(t *testing.T) {
 // TestConcurrentStatusUpdates: many goroutines updating and reading at the same
 // time. Without the lock, Go crashes with "concurrent map writes". It also
 // checks that no update is lost: every job ends with the last status written.
+//
+// A job's phase must follow the rules, so each job goes Pending -> Scheduled once
+// and then stays Scheduled (staying in the same phase is allowed), while the
+// node name changes on every write ("step-0" ... "step-99"). The node name is
+// what shows which write was the last one. Nodes have no phase rules, so their
+// phase can simply change.
 func TestConcurrentStatusUpdates(t *testing.T) {
 	s := NewMemoryStore()
 	for g := range 20 {
@@ -388,7 +396,7 @@ func TestConcurrentStatusUpdates(t *testing.T) {
 		go func(g int) {
 			defer wg.Done()
 			for i := range 100 {
-				s.UpdateJobStatus(fmt.Sprintf("job-%d", g), api.JobStatus{Phase: fmt.Sprintf("step-%d", i)})
+				s.UpdateJobStatus(fmt.Sprintf("job-%d", g), api.JobStatus{Phase: "Scheduled", Node: fmt.Sprintf("step-%d", i)})
 				s.UpdateNodeStatus(fmt.Sprintf("node-%d", g), api.NodeStatus{Phase: fmt.Sprintf("step-%d", i)})
 				s.List() // readers running alongside the writers
 				s.ListNodes()
@@ -399,8 +407,8 @@ func TestConcurrentStatusUpdates(t *testing.T) {
 
 	for g := range 20 {
 		job, _ := s.Get(fmt.Sprintf("job-%d", g))
-		if job.Status.Phase != "step-99" {
-			t.Errorf("job-%d: expected the last update step-99, got %q", g, job.Status.Phase)
+		if job.Status.Phase != "Scheduled" || job.Status.Node != "step-99" {
+			t.Errorf("job-%d: expected the last update (Scheduled on step-99), got %+v", g, job.Status)
 		}
 		node, _ := s.GetNode(fmt.Sprintf("node-%d", g))
 		if node.Status.Phase != "step-99" {
@@ -713,7 +721,7 @@ func TestVersionIsPerNote(t *testing.T) {
 	s.Create(api.Job{Name: "a"})
 	s.Create(api.Job{Name: "b"})
 
-	s.UpdateJobStatus("a", api.JobStatus{Phase: "Running"})
+	s.UpdateJobStatus("a", api.JobStatus{Phase: "Scheduled", Node: "n"})
 
 	a, _ := s.Get("a")
 	b, _ := s.Get("b")
@@ -727,7 +735,7 @@ func TestVersionIsPerNote(t *testing.T) {
 func TestListShowsVersions(t *testing.T) {
 	s := NewMemoryStore()
 	s.Create(api.Job{Name: "a"})
-	s.UpdateJobStatus("a", api.JobStatus{Phase: "Scheduled"})
+	s.UpdateJobStatus("a", api.JobStatus{Phase: "Scheduled", Node: "n"})
 
 	jobs := s.List()
 
@@ -742,7 +750,7 @@ func TestSpecIsKeptWhenVersionBumps(t *testing.T) {
 	s := NewMemoryStore()
 	s.Create(api.Job{Name: "j", Spec: api.JobSpec{Image: "img", GPUs: 2, Priority: 7}})
 
-	updated, _ := s.UpdateJobStatus("j", api.JobStatus{Phase: "Running"})
+	updated, _ := s.UpdateJobStatus("j", api.JobStatus{Phase: "Scheduled", Node: "n"})
 
 	if updated.Spec.Image != "img" || updated.Spec.GPUs != 2 || updated.Spec.Priority != 7 {
 		t.Errorf("the spec changed: %+v", updated.Spec)
@@ -754,7 +762,7 @@ func TestSpecIsKeptWhenVersionBumps(t *testing.T) {
 func TestRecreatedNoteStartsAtOneAgain(t *testing.T) {
 	s := NewMemoryStore()
 	s.Create(api.Job{Name: "j"})
-	s.UpdateJobStatus("j", api.JobStatus{Phase: "Running"})
+	s.UpdateJobStatus("j", api.JobStatus{Phase: "Scheduled", Node: "n"})
 	s.Delete("j")
 
 	s.Create(api.Job{Name: "j"})
@@ -768,7 +776,8 @@ func TestRecreatedNoteStartsAtOneAgain(t *testing.T) {
 // TestConcurrentUpdatesAreAllCounted: 50 goroutines each change the same job.
 // Every change must be counted, so the version ends at 1 + 50. If the update were
 // not protected by the lock, some changes would be lost and the number would be
-// lower.
+// lower. (The first write moves the job Pending -> Scheduled; the other 49 stay
+// Scheduled, which is allowed.)
 func TestConcurrentUpdatesAreAllCounted(t *testing.T) {
 	s := NewMemoryStore()
 	s.Create(api.Job{Name: "j"})
@@ -778,7 +787,7 @@ func TestConcurrentUpdatesAreAllCounted(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			s.UpdateJobStatus("j", api.JobStatus{Phase: "Running"})
+			s.UpdateJobStatus("j", api.JobStatus{Phase: "Scheduled", Node: "n"})
 		}()
 	}
 	wg.Wait()
@@ -847,7 +856,7 @@ func TestJobUpdateWithVersionZeroSkipsTheCheck(t *testing.T) {
 	s := NewMemoryStore()
 	s.Create(api.Job{Name: "j"})
 	for range 6 {
-		s.UpdateJobStatus("j", api.JobStatus{Phase: "Running"}) // now version 7
+		s.UpdateJobStatus("j", api.JobStatus{Phase: "Scheduled", Node: "n"}) // now version 7
 	}
 
 	job, err := s.UpdateJobStatusIfVersion("j", api.JobStatus{Phase: "Pending"}, 0)
@@ -917,7 +926,7 @@ func TestOldJobUpdateStillIgnoresVersions(t *testing.T) {
 	s := NewMemoryStore()
 	s.Create(api.Job{Name: "j"})
 
-	_, ok1 := s.UpdateJobStatus("j", api.JobStatus{Phase: "Running"})
+	_, ok1 := s.UpdateJobStatus("j", api.JobStatus{Phase: "Scheduled", Node: "n"})
 	_, ok2 := s.UpdateJobStatus("j", api.JobStatus{Phase: "Pending"})
 	_, ok3 := s.UpdateJobStatus("ghost", api.JobStatus{Phase: "Pending"})
 
@@ -1026,7 +1035,7 @@ func TestRacingWritersOnlyOneWins(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			_, err := s.UpdateJobStatusIfVersion("j", api.JobStatus{Phase: "Scheduled"}, 1)
+			_, err := s.UpdateJobStatusIfVersion("j", api.JobStatus{Phase: "Scheduled", Node: "n"}, 1)
 			mu.Lock()
 			defer mu.Unlock()
 			if err == nil {
@@ -1044,5 +1053,412 @@ func TestRacingWritersOnlyOneWins(t *testing.T) {
 	job, _ := s.Get("j")
 	if job.Version != 2 {
 		t.Errorf("exactly one change should be counted, version is %d", job.Version)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Phase rules: which changes a job's life allows.
+//
+//	Pending   -> Scheduled              the scheduler
+//	Scheduled -> Running                the agent
+//	Scheduled -> Pending                the controller (the node died before the start)
+//	Running   -> Succeeded or Failed    the agent
+//	Running   -> Pending                the controller (the node died while running)
+//	Succeeded, Failed                   the end
+// ---------------------------------------------------------------------------
+
+// statusIn builds a correct status for a phase: Pending has no node, every other
+// phase names node "n". The tests use it so they only say what they care about.
+func statusIn(phase string) api.JobStatus {
+	if phase == "Pending" {
+		return api.JobStatus{Phase: "Pending"}
+	}
+	return api.JobStatus{Phase: phase, Node: "n"}
+}
+
+// jobIn puts a job on the board that is already in the given phase. Create does
+// not apply the rules (the server always creates jobs as Pending), so a test can
+// start a job in any phase it needs.
+func jobIn(s *MemoryStore, name, phase string) {
+	s.Create(api.Job{Name: name, Status: statusIn(phase)})
+}
+
+// TestEveryPhaseMove checks the whole map in one table: every pair of phases, with
+// a correct status for each. 6 moves are allowed, 5 "stay in the same phase" moves
+// are allowed, and everything else is refused.
+func TestEveryPhaseMove(t *testing.T) {
+	phases := []string{"Pending", "Scheduled", "Running", "Succeeded", "Failed"}
+
+	allowed := map[string]bool{
+		"Pending>Scheduled": true,
+		"Scheduled>Running": true,
+		"Scheduled>Pending": true,
+		"Running>Succeeded": true,
+		"Running>Failed":    true,
+		"Running>Pending":   true,
+	}
+
+	for _, from := range phases {
+		for _, to := range phases {
+			want := from == to || allowed[from+">"+to]
+
+			err := checkJobMove(statusIn(from), statusIn(to))
+
+			if want && err != nil {
+				t.Errorf("%s -> %s should be allowed, got %v", from, to, err)
+			}
+			if !want && !errors.Is(err, ErrInvalidTransition) {
+				t.Errorf("%s -> %s should be refused with ErrInvalidTransition, got %v", from, to, err)
+			}
+		}
+	}
+}
+
+// TestJobGoesThroughItsWholeLife walks one job from start to finish through the
+// store, sending the version it just read each time, the way a careful worker does.
+func TestJobGoesThroughItsWholeLife(t *testing.T) {
+	s := NewMemoryStore()
+	jobIn(s, "j", "Pending") // version 1
+
+	steps := []string{"Scheduled", "Running", "Succeeded"}
+	version := 1
+	for _, phase := range steps {
+		job, err := s.UpdateJobStatusIfVersion("j", statusIn(phase), version)
+		if err != nil {
+			t.Fatalf("moving to %s should work, got %v", phase, err)
+		}
+		if job.Status.Phase != phase {
+			t.Fatalf("expected phase %s, got %s", phase, job.Status.Phase)
+		}
+		version = job.Version
+	}
+
+	if version != 4 {
+		t.Errorf("three changes after version 1 should end at version 4, got %d", version)
+	}
+}
+
+// TestFinishedJobsCannotMove: Succeeded and Failed are the end. Whatever phase is
+// asked for, the job stays as it was.
+func TestFinishedJobsCannotMove(t *testing.T) {
+	for _, end := range []string{"Succeeded", "Failed"} {
+		for _, to := range []string{"Pending", "Scheduled", "Running", "Succeeded", "Failed"} {
+			if to == end {
+				continue // staying in the same phase is allowed
+			}
+			s := NewMemoryStore()
+			jobIn(s, "j", end)
+
+			_, err := s.UpdateJobStatusIfVersion("j", statusIn(to), 0)
+
+			if !errors.Is(err, ErrInvalidTransition) {
+				t.Errorf("%s -> %s should be refused, got %v", end, to, err)
+			}
+			if job, _ := s.Get("j"); job.Status.Phase != end || job.Version != 1 {
+				t.Errorf("%s -> %s: a refused move must change nothing, got %+v", end, to, job)
+			}
+		}
+	}
+}
+
+// TestRefusedMoveChangesNothing: a job that is refused keeps its status AND its
+// version, so the refusal leaves no trace on the board.
+func TestRefusedMoveChangesNothing(t *testing.T) {
+	s := NewMemoryStore()
+	jobIn(s, "j", "Pending")
+
+	_, err := s.UpdateJobStatusIfVersion("j", api.JobStatus{Phase: "Running", Node: "n"}, 0)
+
+	if !errors.Is(err, ErrInvalidTransition) {
+		t.Fatalf("Pending -> Running skips the scheduler, expected ErrInvalidTransition, got %v", err)
+	}
+	job, _ := s.Get("j")
+	if job.Status.Phase != "Pending" || job.Status.Node != "" || job.Version != 1 {
+		t.Errorf("expected the job untouched at version 1, got %+v", job)
+	}
+}
+
+// TestRefusalExplainsItself: the error says which move was refused, so a person
+// reading it knows what to fix.
+func TestRefusalExplainsItself(t *testing.T) {
+	s := NewMemoryStore()
+	jobIn(s, "j", "Succeeded")
+
+	_, err := s.UpdateJobStatusIfVersion("j", statusIn("Running"), 0)
+
+	if err == nil || !strings.Contains(err.Error(), "a Succeeded job cannot become Running") {
+		t.Errorf("expected a message naming the move, got %v", err)
+	}
+	if err != nil && !strings.Contains(err.Error(), "invalid phase change") {
+		t.Errorf("expected the sentinel text in the message, got %v", err)
+	}
+}
+
+// TestRefusalIsNotAConflictOrNotFound: the three answers stay distinct, because
+// callers react to them differently (a conflict is retried, a bad move is not).
+func TestRefusalIsNotAConflictOrNotFound(t *testing.T) {
+	s := NewMemoryStore()
+	jobIn(s, "j", "Succeeded")
+
+	_, err := s.UpdateJobStatusIfVersion("j", statusIn("Running"), 0)
+
+	if errors.Is(err, ErrConflict) || errors.Is(err, ErrNotFound) {
+		t.Errorf("a refused move must not look like a conflict or a missing job, got %v", err)
+	}
+}
+
+// TestStaleVersionIsReportedBeforeABadMove: if the caller's information is out of
+// date, the useful answer is "read again" (ErrConflict). We do not judge a move
+// that was based on a stale reading.
+func TestStaleVersionIsReportedBeforeABadMove(t *testing.T) {
+	s := NewMemoryStore()
+	jobIn(s, "j", "Pending") // version 1
+
+	_, err := s.UpdateJobStatusIfVersion("j", statusIn("Succeeded"), 9) // wrong version AND a bad move
+
+	if !errors.Is(err, ErrConflict) {
+		t.Errorf("expected ErrConflict first, got %v", err)
+	}
+}
+
+// TestMissingJobIsReportedBeforeABadMove: no such job is ErrNotFound, whatever the
+// status looks like.
+func TestMissingJobIsReportedBeforeABadMove(t *testing.T) {
+	s := NewMemoryStore()
+
+	_, err := s.UpdateJobStatusIfVersion("ghost", api.JobStatus{Phase: "Running"}, 0) // no node either
+
+	if !errors.Is(err, ErrNotFound) {
+		t.Errorf("expected ErrNotFound, got %v", err)
+	}
+}
+
+// TestSamePhaseWriteIsAllowed: writing the phase the job already has is fine. It
+// makes a repeated write (a retry) harmless. It is still a change, so the version
+// goes up.
+func TestSamePhaseWriteIsAllowed(t *testing.T) {
+	s := NewMemoryStore()
+	jobIn(s, "j", "Running") // version 1
+
+	job, err := s.UpdateJobStatusIfVersion("j", statusIn("Running"), 1)
+
+	if err != nil {
+		t.Fatalf("Running -> Running should be allowed, got %v", err)
+	}
+	if job.Version != 2 {
+		t.Errorf("a repeated write is still a change: expected version 2, got %d", job.Version)
+	}
+}
+
+// TestSamePhaseWriteStillNeedsACorrectNode: "same phase" skips the move check only.
+// The node rules still apply.
+func TestSamePhaseWriteStillNeedsACorrectNode(t *testing.T) {
+	s := NewMemoryStore()
+	jobIn(s, "j", "Running")
+
+	_, err := s.UpdateJobStatusIfVersion("j", api.JobStatus{Phase: "Running"}, 0) // no node
+
+	if !errors.Is(err, ErrInvalidTransition) {
+		t.Errorf("a Running job with no node must be refused, got %v", err)
+	}
+}
+
+// TestJobWithNoPhaseCountsAsPending: a job put on the board with an empty status
+// is treated as Pending, so it can be scheduled but cannot jump to Running.
+func TestJobWithNoPhaseCountsAsPending(t *testing.T) {
+	s := NewMemoryStore()
+	s.Create(api.Job{Name: "j"}) // empty status
+
+	_, errJump := s.UpdateJobStatusIfVersion("j", statusIn("Running"), 0)
+	_, errSchedule := s.UpdateJobStatusIfVersion("j", statusIn("Scheduled"), 0)
+
+	if !errors.Is(errJump, ErrInvalidTransition) || !strings.Contains(errJump.Error(), "a Pending job cannot become Running") {
+		t.Errorf("an empty phase must count as Pending, got %v", errJump)
+	}
+	if errSchedule != nil {
+		t.Errorf("a job with no phase should be schedulable, got %v", errSchedule)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Phase rules: the node name.
+// ---------------------------------------------------------------------------
+
+// TestPhasesThatBelongToANodeNeedOne: Scheduled, Running, Succeeded and Failed
+// must all say which node the job is on.
+func TestPhasesThatBelongToANodeNeedOne(t *testing.T) {
+	moves := []struct{ from, to string }{
+		{"Pending", "Scheduled"},
+		{"Scheduled", "Running"},
+		{"Running", "Succeeded"},
+		{"Running", "Failed"},
+	}
+	for _, m := range moves {
+		s := NewMemoryStore()
+		jobIn(s, "j", m.from)
+
+		_, err := s.UpdateJobStatusIfVersion("j", api.JobStatus{Phase: m.to}, 0) // no node
+
+		if !errors.Is(err, ErrInvalidTransition) || !strings.Contains(err.Error(), "must name its node") {
+			t.Errorf("%s -> %s with no node should be refused, got %v", m.from, m.to, err)
+		}
+		if job, _ := s.Get("j"); job.Status.Phase != m.from || job.Version != 1 {
+			t.Errorf("%s -> %s: a refused move must change nothing, got %+v", m.from, m.to, job)
+		}
+	}
+}
+
+// TestPendingMustNotNameANode: a job that is waiting has no node yet.
+func TestPendingMustNotNameANode(t *testing.T) {
+	s := NewMemoryStore()
+	jobIn(s, "j", "Running")
+
+	_, err := s.UpdateJobStatusIfVersion("j", api.JobStatus{Phase: "Pending", Node: "n"}, 0)
+
+	if !errors.Is(err, ErrInvalidTransition) || !strings.Contains(err.Error(), "has no node yet") {
+		t.Errorf("a Pending job naming a node should be refused, got %v", err)
+	}
+}
+
+// TestFinishedJobKeepsItsNode: Succeeded and Failed keep the node name, so we can
+// still see where the job ran.
+func TestFinishedJobKeepsItsNode(t *testing.T) {
+	for _, end := range []string{"Succeeded", "Failed"} {
+		s := NewMemoryStore()
+		jobIn(s, "j", "Running")
+
+		job, err := s.UpdateJobStatusIfVersion("j", api.JobStatus{Phase: end, Node: "n"}, 0)
+
+		if err != nil || job.Status.Node != "n" {
+			t.Errorf("%s should keep node n, got %+v, err %v", end, job.Status, err)
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Phase rules: the controller and the agent.
+// ---------------------------------------------------------------------------
+
+// TestControllerSendsAJobBackAndItIsPlacedAgain: the node died while the job was
+// Running. The controller sets it back to Pending (the old node disappears by
+// itself, because the whole status is replaced), and the scheduler can then place
+// it on another node.
+func TestControllerSendsAJobBackAndItIsPlacedAgain(t *testing.T) {
+	s := NewMemoryStore()
+	jobIn(s, "j", "Running") // on node n, version 1
+
+	back, err := s.UpdateJobStatusIfVersion("j", api.JobStatus{Phase: "Pending"}, 1)
+	if err != nil {
+		t.Fatalf("Running -> Pending (node died) should work, got %v", err)
+	}
+	if back.Status.Node != "" {
+		t.Errorf("the old node must be gone, got %q", back.Status.Node)
+	}
+
+	again, err := s.UpdateJobStatusIfVersion("j", api.JobStatus{Phase: "Scheduled", Node: "other"}, back.Version)
+
+	if err != nil || again.Status.Node != "other" {
+		t.Errorf("the job should be placed on another node, got %+v, err %v", again.Status, err)
+	}
+}
+
+// TestAgentAndControllerCollide: a job is Scheduled. The agent wants to start it
+// (Scheduled -> Running) and the controller wants to send it back (Scheduled ->
+// Pending). Both read version 2 and write at the same moment. Both moves are legal,
+// so it is the VERSION that decides: exactly one wins, the other gets ErrConflict,
+// and the job ends up exactly as the winner left it. Repeated many times so the two
+// writers take turns arriving first.
+func TestAgentAndControllerCollide(t *testing.T) {
+	for round := range 300 {
+		s := NewMemoryStore()
+		jobIn(s, "j", "Scheduled") // version 1: both writers read this
+
+		var agentErr, controllerErr error
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			_, agentErr = s.UpdateJobStatusIfVersion("j", api.JobStatus{Phase: "Running", Node: "n"}, 1)
+		}()
+		go func() {
+			defer wg.Done()
+			_, controllerErr = s.UpdateJobStatusIfVersion("j", api.JobStatus{Phase: "Pending"}, 1)
+		}()
+		wg.Wait()
+
+		agentWon := agentErr == nil
+		controllerWon := controllerErr == nil
+		if agentWon == controllerWon {
+			t.Fatalf("round %d: exactly one writer must win, got agent=%v controller=%v", round, agentErr, controllerErr)
+		}
+
+		job, _ := s.Get("j")
+		if job.Version != 2 {
+			t.Fatalf("round %d: only one change may be counted, version is %d", round, job.Version)
+		}
+		if agentWon {
+			if !errors.Is(controllerErr, ErrConflict) || job.Status.Phase != "Running" {
+				t.Fatalf("round %d: agent won, so the controller must get ErrConflict and the job be Running, got %v and %+v", round, controllerErr, job.Status)
+			}
+		} else {
+			if !errors.Is(agentErr, ErrConflict) || job.Status.Phase != "Pending" || job.Status.Node != "" {
+				t.Fatalf("round %d: controller won, so the agent must get ErrConflict and the job be Pending, got %v and %+v", round, agentErr, job.Status)
+			}
+		}
+	}
+}
+
+// TestRefusedMovesNeverGetThroughConcurrently: 50 writers all try an illegal move
+// (Pending -> Running) at once. None may succeed, and the job must stay untouched.
+func TestRefusedMovesNeverGetThroughConcurrently(t *testing.T) {
+	s := NewMemoryStore()
+	jobIn(s, "j", "Pending")
+
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	succeeded := 0
+	for range 50 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := s.UpdateJobStatusIfVersion("j", api.JobStatus{Phase: "Running", Node: "n"}, 0)
+			if err == nil {
+				mu.Lock()
+				succeeded++
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+
+	if job, _ := s.Get("j"); succeeded != 0 || job.Status.Phase != "Pending" || job.Version != 1 {
+		t.Errorf("no illegal move may get through, got %d successes and %+v", succeeded, job)
+	}
+}
+
+// TestOldJobUpdateAlsoRefusesBadMoves: the version-free method applies the same
+// rules, and reports a refusal as false.
+func TestOldJobUpdateAlsoRefusesBadMoves(t *testing.T) {
+	s := NewMemoryStore()
+	jobIn(s, "j", "Pending")
+
+	_, okBad := s.UpdateJobStatus("j", api.JobStatus{Phase: "Running", Node: "n"})
+	_, okGood := s.UpdateJobStatus("j", statusIn("Scheduled"))
+
+	if okBad || !okGood {
+		t.Errorf("expected false for the bad move and true for the good one, got %v and %v", okBad, okGood)
+	}
+}
+
+// TestNodesHaveNoPhaseRules: only jobs follow the map. A node can go Ready ->
+// NotReady -> Ready as often as it likes (a heartbeat brings it back).
+func TestNodesHaveNoPhaseRules(t *testing.T) {
+	s := NewMemoryStore()
+	s.CreateNode(api.Node{Name: "n", Status: api.NodeStatus{Phase: "Ready"}})
+
+	for _, phase := range []string{"NotReady", "Ready", "NotReady", "NotReady", "Ready"} {
+		if _, err := s.UpdateNodeStatusIfVersion("n", api.NodeStatus{Phase: phase}, 0); err != nil {
+			t.Errorf("a node should be able to become %s, got %v", phase, err)
+		}
 	}
 }

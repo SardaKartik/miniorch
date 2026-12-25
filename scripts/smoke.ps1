@@ -12,6 +12,8 @@
 # it will not touch your own jobs and nodes.
 #
 # Besides the HTTP routes it also checks:
+#   - job phases: the legal path (and the way back to Pending), and the 422 for
+#     every move the rules do not allow
 #   - version numbers: the version a write carries, and the 409 for a stale one
 #   - the real mo-scheduler program: it is built, started for a few seconds, and
 #     must give a waiting job a node. This part is skipped (with a message) if Go
@@ -105,11 +107,22 @@ $nodeNone  = New-BodyFile "node-none.json"  '{"spec":{"gpus":1}}'
 $broken    = New-BodyFile "broken.json"     '{oops'
 $job       = New-BodyFile "job.json"        '{"name":"smoke-job","spec":{"image":"pytorch","gpus":1,"priority":10}}'
 $empty     = New-BodyFile "empty.json"      '{}'
+$jobSched  = New-BodyFile "job-sched.json"  '{"phase":"Scheduled","node":"smoke-node-b"}'
 $jobRun    = New-BodyFile "job-run.json"    '{"phase":"Running","node":"smoke-node-b"}'
 $jobTypo   = New-BodyFile "job-typo.json"   '{"phase":"Runing"}'
 $nodeDown  = New-BodyFile "node-down.json"  '{"phase":"NotReady"}'
 $nodeUp    = New-BodyFile "node-up.json"    '{"phase":"Ready"}'
 $nodeTypo  = New-BodyFile "node-typo.json"  '{"phase":"Dead"}'
+
+# Bodies for the phase-rule checks. The rules job asks for 999 GPUs, so no scheduler
+# (yours, or the one this script starts) can ever place it and change it behind our
+# back.
+$rulesJob      = New-BodyFile "rules-job.json"      '{"name":"smoke-rules-job","spec":{"image":"pytorch","gpus":999,"priority":1}}'
+$rSucceeded    = New-BodyFile "r-succeeded.json"    '{"phase":"Succeeded","node":"smoke-node-b"}'
+$rSchedNoNode  = New-BodyFile "r-sched-no-node.json" '{"phase":"Scheduled"}'
+$rRunNoNode    = New-BodyFile "r-run-no-node.json"  '{"phase":"Running"}'
+$rPendingNode  = New-BodyFile "r-pending-node.json" '{"phase":"Pending","node":"smoke-node-b"}'
+$rPending      = New-BodyFile "r-pending.json"      '{"phase":"Pending"}'
 
 # Bodies for the version checks. The version job asks for 999 GPUs so that no
 # scheduler (yours, or the one this script starts) can ever place it and change its
@@ -133,7 +146,7 @@ $schedBig  = New-BodyFile "sched-big.json"  '{"name":"smoke-sched-big","spec":{"
 
 # Remove leftovers from an earlier run that was interrupted.
 foreach ($n in "smoke-node-a", "smoke-node-b", "smoke-node-cpu", "smoke-node-ver", "smoke-node-sched") { Send "DELETE" "/nodes/$n" $null | Out-Null }
-foreach ($j in "smoke-job", "smoke-ver-job", "smoke-sched-job", "smoke-sched-big") { Send "DELETE" "/jobs/$j" $null | Out-Null }
+foreach ($j in "smoke-job", "smoke-ver-job", "smoke-rules-job", "smoke-sched-job", "smoke-sched-big") { Send "DELETE" "/jobs/$j" $null | Out-Null }
 
 # Keep asking for a path until its reply contains some text, or give up after a
 # number of seconds. Used to wait for the scheduler, which works on a timer.
@@ -207,8 +220,11 @@ Check "GET /jobs does not list nodes" $jobList 200 "" "smoke-node"
 # PUT /jobs/{name}/status and PUT /nodes/{name}/status change ONLY the status.
 Write-Host ""
 Write-Host "Status updates: jobs" -ForegroundColor Cyan
-Check "PUT /jobs/smoke-job/status (Running on a node) -> 200"  (Send "PUT" "/jobs/smoke-job/status" $jobRun) 200 '"phase":"Running"'
-Check "  the reply names the node and keeps the spec"           (Send "PUT" "/jobs/smoke-job/status" $jobRun) 200 '"image":"pytorch"'
+# A job must be scheduled before it can run (see "Job phases" below), so the path
+# is Pending -> Scheduled -> Running.
+Check "PUT /jobs/smoke-job/status (Scheduled on a node) -> 200" (Send "PUT" "/jobs/smoke-job/status" $jobSched) 200 '"phase":"Scheduled"'
+Check "PUT /jobs/smoke-job/status (then Running) -> 200"       (Send "PUT" "/jobs/smoke-job/status" $jobRun) 200 '"phase":"Running"'
+Check "  the same phase again is fine, and the spec is kept"    (Send "PUT" "/jobs/smoke-job/status" $jobRun) 200 '"image":"pytorch"'
 Check "GET /jobs/smoke-job shows the saved status"             (Send "GET" "/jobs/smoke-job" $null) 200 '"node":"smoke-node-b"'
 Check "PUT /jobs/smoke-job/status (typo in phase) -> 400"      (Send "PUT" "/jobs/smoke-job/status" $jobTypo) 400 "status.phase must be one of"
 Check "PUT /jobs/smoke-job/status (broken JSON) -> 400"        (Send "PUT" "/jobs/smoke-job/status" $broken) 400 "invalid JSON"
@@ -240,6 +256,38 @@ Check "a heartbeat brings a NotReady node back to Ready"       (Send "POST" "/no
 Check "POST /nodes/smoke-nope/heartbeat (unknown node) -> 404" (Send "POST" "/nodes/smoke-nope/heartbeat" $null) 404 "node not found"
 Check "  it did not create the node"                          (Send "GET" "/nodes/smoke-nope" $null) 404
 Check "GET /nodes/smoke-node-b/heartbeat (wrong method) -> 405" (Send "GET" "/nodes/smoke-node-b/heartbeat" $null) 405
+
+# --- Job phases: the rules ---------------------------------------------------
+# A job's phase may only change along these lines:
+#
+#   Pending -> Scheduled -> Running -> Succeeded / Failed     (the normal way)
+#   Scheduled -> Pending, Running -> Pending                  (the controller, when a node dies)
+#   Succeeded and Failed are the end.
+#
+# Scheduled, Running, Succeeded and Failed must name a node; Pending must not.
+# A change the rules do not allow is refused with 422 and the reason, and changes
+# nothing (not even the version).
+Write-Host ""
+Write-Host "Job phases: the rules" -ForegroundColor Cyan
+Check "POST /jobs (a job for the rules) -> 201, Pending, version 1" (Send "POST" "/jobs" $rulesJob) 201 '"version":1}'
+Check "Pending -> Running skips the scheduler -> 422"          (Send "PUT" "/jobs/smoke-rules-job/status" $jobRun) 422 "a Pending job cannot become Running"
+Check "Pending -> Succeeded cannot finish without running -> 422" (Send "PUT" "/jobs/smoke-rules-job/status" $rSucceeded) 422 "cannot become Succeeded"
+Check "Scheduled with no node -> 422"                          (Send "PUT" "/jobs/smoke-rules-job/status" $rSchedNoNode) 422 "must name its node"
+Check "  refused moves changed nothing (still Pending, version 1)" (Send "GET" "/jobs/smoke-rules-job" $null) 200 '"version":1}' "Scheduled"
+Check "Pending -> Scheduled on a node -> 200"                   (Send "PUT" "/jobs/smoke-rules-job/status" $jobSched) 200 '"version":2}'
+Check "Pending with a node -> 422"                             (Send "PUT" "/jobs/smoke-rules-job/status" $rPendingNode) 422 "has no node yet"
+Check "Scheduled -> Succeeded must run first -> 422"           (Send "PUT" "/jobs/smoke-rules-job/status" $rSucceeded) 422 "a Scheduled job cannot become Succeeded"
+Check "Scheduled -> Running -> 200"                            (Send "PUT" "/jobs/smoke-rules-job/status" $jobRun) 200 '"version":3}'
+Check "Running with no node -> 422"                            (Send "PUT" "/jobs/smoke-rules-job/status" $rRunNoNode) 422 "must name its node"
+Check "Running -> Pending (the node died) -> 200, node is gone" (Send "PUT" "/jobs/smoke-rules-job/status" $rPending) 200 '"phase":"Pending"' '"node"'
+Check "  and it can be scheduled again -> 200"                 (Send "PUT" "/jobs/smoke-rules-job/status" $jobSched) 200 '"version":5}'
+Check "Scheduled -> Running -> 200"                            (Send "PUT" "/jobs/smoke-rules-job/status" $jobRun) 200 '"version":6}'
+Check "Running -> Succeeded -> 200"                            (Send "PUT" "/jobs/smoke-rules-job/status" $rSucceeded) 200 '"version":7}'
+Check "Succeeded -> Running: a finished job cannot restart -> 422" (Send "PUT" "/jobs/smoke-rules-job/status" $jobRun) 422 "a Succeeded job cannot become Running"
+Check "Succeeded -> Pending -> 422"                            (Send "PUT" "/jobs/smoke-rules-job/status" $rPending) 422 "a Succeeded job cannot become Pending"
+Check "  the finished job is untouched (Succeeded, version 7)" (Send "GET" "/jobs/smoke-rules-job" $null) 200 '"version":7}' "Pending"
+Check "an unknown phase word is still 400, not 422"            (Send "PUT" "/jobs/smoke-rules-job/status" $jobTypo) 400 "status.phase must be one of"
+Check "a stale version is 409, not 422"                        (Send "PUT" "/jobs/smoke-rules-job/status" (New-BodyFile "r-stale.json" '{"phase":"Running","node":"smoke-node-b","version":1}')) 409 "changed since you read it"
 
 # --- Version numbers ---------------------------------------------------------
 # Every job and node has a version: 1 when created, +1 on every change. A status
@@ -333,7 +381,7 @@ Check "DELETE /jobs/smoke-job (again) -> 404"               (Send "DELETE" "/job
 
 # --- Clean up what is left ---------------------------------------------------
 foreach ($n in "smoke-node-b", "smoke-node-cpu", "smoke-node-ver", "smoke-node-sched") { Send "DELETE" "/nodes/$n" $null | Out-Null }
-foreach ($j in "smoke-ver-job", "smoke-sched-job", "smoke-sched-big") { Send "DELETE" "/jobs/$j" $null | Out-Null }
+foreach ($j in "smoke-ver-job", "smoke-rules-job", "smoke-sched-job", "smoke-sched-big") { Send "DELETE" "/jobs/$j" $null | Out-Null }
 Remove-Item -Recurse -Force $tmp
 
 # --- Result ------------------------------------------------------------------

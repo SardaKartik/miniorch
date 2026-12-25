@@ -57,6 +57,62 @@ var ErrNotFound = errors.New("not found")
 // has moved on since. The writer must read the note again and decide again.
 var ErrConflict = errors.New("the note was changed since it was read")
 
+// ErrInvalidTransition is returned when a job status update breaks the rules of
+// the job's life, for example a Succeeded job being set to Running. Unlike
+// ErrConflict, reading the job again will not help: the move itself is not
+// allowed. The error that is returned wraps this one and adds the reason, so
+// err.Error() can be shown to the caller.
+var ErrInvalidTransition = errors.New("invalid phase change")
+
+// allowedJobMoves is the map of legal phase changes for a job: from a phase, to
+// which phases it may go.
+//
+//	Pending   -> Scheduled              the scheduler picks a node
+//	Scheduled -> Running                the agent starts the job
+//	Scheduled -> Pending                the controller: the node died before the start
+//	Running   -> Succeeded or Failed    the agent reports the end
+//	Running   -> Pending                the controller: the node died while running
+//	Succeeded, Failed                   the end: nothing may follow
+//
+// Staying in the same phase is always allowed (checkJobMove handles that). Who
+// may make each move is not checked yet, because the server does not know who is
+// calling.
+var allowedJobMoves = map[string]map[string]bool{
+	"Pending":   {"Scheduled": true},
+	"Scheduled": {"Running": true, "Pending": true},
+	"Running":   {"Succeeded": true, "Failed": true, "Pending": true},
+}
+
+// checkJobMove decides whether a job may change from the status it has now (from)
+// to the status it is being given (to). It returns nil if the change is allowed,
+// and an error wrapping ErrInvalidTransition (with the reason) if not.
+func checkJobMove(from, to api.JobStatus) error {
+	// A job that has no phase yet counts as Pending. (The server always creates
+	// jobs as Pending; this only matters for jobs put on the board directly.)
+	fromPhase := from.Phase
+	if fromPhase == "" {
+		fromPhase = "Pending"
+	}
+
+	// 1. The move itself. Staying in the same phase is allowed: it changes nothing
+	//    about the job's life, and it makes a repeated write (a retry) harmless.
+	if fromPhase != to.Phase && !allowedJobMoves[fromPhase][to.Phase] {
+		return fmt.Errorf("%w: a %s job cannot become %s", ErrInvalidTransition, fromPhase, to.Phase)
+	}
+
+	// 2. The node. Waiting means no node yet. Every other phase belongs to a node
+	//    (Succeeded and Failed keep it, so we can see where the job ran).
+	if to.Phase == "Pending" {
+		if to.Node != "" {
+			return fmt.Errorf("%w: a Pending job has no node yet, but the status names %q", ErrInvalidTransition, to.Node)
+		}
+	} else if to.Node == "" {
+		return fmt.Errorf("%w: a %s job must name its node", ErrInvalidTransition, to.Phase)
+	}
+
+	return nil
+}
+
 // JobAlreadyExistsError is returned when we try to create a job whose name is
 // already on the board. It remembers which name caused the problem.
 type JobAlreadyExistsError struct {
@@ -152,6 +208,8 @@ func (s *MemoryStore) List() []api.Job {
 //   - the updated job and nil, when the change was made
 //   - ErrNotFound, when there is no job with that name
 //   - ErrConflict, when the job's version is not the one the caller sent
+//   - ErrInvalidTransition (wrapped, with the reason), when the change breaks the
+//     rules of the job's life
 //
 // Version 0 means "do not check", because real versions start at 1.
 func (s *MemoryStore) UpdateJobStatusIfVersion(name string, status api.JobStatus, version int) (api.Job, error) {
@@ -171,7 +229,14 @@ func (s *MemoryStore) UpdateJobStatusIfVersion(name string, status api.JobStatus
 		return api.Job{}, ErrConflict
 	}
 
-	// 3. Change ONLY the status, bump the version, and save.
+	// 3. Refuse a change the job's life does not allow (Succeeded -> Running, a
+	//    Running job with no node, ...). Checked under the same lock, against the
+	//    status the job has RIGHT NOW, so nobody can slip in between.
+	if err := checkJobMove(job.Status, status); err != nil {
+		return api.Job{}, err
+	}
+
+	// 4. Change ONLY the status, bump the version, and save.
 	job.Status = status
 	job.Version++
 	s.jobs[name] = job
@@ -179,8 +244,10 @@ func (s *MemoryStore) UpdateJobStatusIfVersion(name string, status api.JobStatus
 }
 
 // UpdateJobStatus replaces the status of one job without checking its version.
-// It returns the updated job and true, or an empty job and false when there is
-// no job with that name.
+// It returns the updated job and true, or an empty job and false when the update
+// did not happen: there is no job with that name, or the change breaks the rules
+// of the job's life (the phase rules are always checked; use
+// UpdateJobStatusIfVersion to learn which of the two it was).
 func (s *MemoryStore) UpdateJobStatus(name string, status api.JobStatus) (api.Job, bool) {
 	job, err := s.UpdateJobStatusIfVersion(name, status, 0)
 	return job, err == nil
