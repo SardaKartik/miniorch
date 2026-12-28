@@ -1,0 +1,116 @@
+<svg xmlns="http://www.w3.org/2000/svg" xml:space="preserve" width="940" height="590" viewBox="0 0 940 590" role="img" aria-labelledby="t d">
+<title id="t">MiniOrch: the life of a job, and who moves it</title>
+<desc id="d">A job moves from Pending to Scheduled (the scheduler picks a node), from Scheduled to Running (the agent claims it), and from Running to Succeeded or Failed (the agent reports the end). Succeeded and Failed are the end. The controller can send a Scheduled or Running job back to Pending when its node dies. The server refuses any other move with a 422. Scheduled, Running, Succeeded and Failed must name a node; Pending must not. Writing the same phase again is allowed.</desc>
+<style>
+  :root {
+    --bg:#f5f7f6; --fg:#1b2420; --muted:#5a6762; --line:#c8d2cd; --card:#ffffff;
+    --accent:#0e7468; --accent-bg:#e3f1ee; --warm:#8a4b08; --warm-bg:#fbe9c9;
+    --bad:#a5321f; --bad-bg:#fbdcd5;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg:#111715; --fg:#e4ebe8; --muted:#9aa8a2; --line:#33403b; --card:#1a2321;
+      --accent:#4fd1be; --accent-bg:#16302c; --warm:#f2b862; --warm-bg:#3d2f12;
+      --bad:#ff9686; --bad-bg:#44211b;
+    }
+  }
+  .bg   { fill: var(--bg); }
+  text  { fill: var(--fg); font-family: "Segoe UI", system-ui, -apple-system, Arial, sans-serif; white-space: pre; }
+  .title{ font-size: 22px; font-weight: 600; }
+  .sub  { font-size: 13px; fill: var(--muted); }
+  .h    { font-size: 14px; font-weight: 600; }
+  .st   { font-size: 15px; font-weight: 600; }
+  .s    { font-size: 12px; }
+  .sm   { font-size: 12px; fill: var(--muted); }
+  .lbl  { font-size: 12px; paint-order: stroke; stroke: var(--bg); stroke-width: 6px; stroke-linejoin: round; }
+  .who  { font-size: 12px; font-weight: 600; fill: var(--accent); paint-order: stroke; stroke: var(--bg); stroke-width: 6px; stroke-linejoin: round; }
+  .whoc { font-size: 12px; font-weight: 600; fill: var(--warm); paint-order: stroke; stroke: var(--bg); stroke-width: 6px; stroke-linejoin: round; }
+  .m    { font-family: Consolas, "Cascadia Mono", "Courier New", monospace; font-size: 12px; }
+  .box  { fill: var(--card); stroke: var(--fg); stroke-width: 1.4; }
+  .good { fill: var(--accent-bg); stroke: var(--accent); stroke-width: 1.6; }
+  .bad  { fill: var(--bad-bg); stroke: var(--bad); stroke-width: 1.6; }
+  .inner{ fill: var(--card); stroke: var(--line); stroke-width: 1; }
+  .flow { stroke: var(--accent); stroke-width: 2; fill: none; }
+  .back { stroke: var(--warm); stroke-width: 1.8; fill: none; stroke-dasharray: 6 4; }
+  .goodt{ fill: var(--accent); font-weight: 600; }
+  .badt { fill: var(--bad); font-weight: 600; }
+  .hlt  { fill: var(--warm); font-weight: 600; }
+</style>
+<defs>
+  <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M1 1 L9 5 L1 9 z" fill="#0e9a88"/></marker>
+  <marker id="arrw" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M1 1 L9 5 L1 9 z" fill="#b8741a"/></marker>
+</defs>
+<rect class="bg" width="940" height="590"/>
+
+<text class="title" x="20" y="34">MiniOrch: the life of a job, and who moves it</text>
+<text class="sub" x="20" y="54">The server refuses any move that is not on this map (422). Succeeded and Failed are the end.</text>
+
+<!-- states -->
+<rect class="box" x="30" y="140" width="130" height="56" rx="10"/>
+<text class="st" x="95" y="164" text-anchor="middle">Pending</text>
+<text class="sm" x="95" y="182" text-anchor="middle">no node yet</text>
+
+<rect class="box" x="250" y="140" width="130" height="56" rx="10"/>
+<text class="st" x="315" y="164" text-anchor="middle">Scheduled</text>
+<text class="sm" x="315" y="182" text-anchor="middle">a node is chosen</text>
+
+<rect class="box" x="470" y="140" width="130" height="56" rx="10"/>
+<text class="st" x="535" y="164" text-anchor="middle">Running</text>
+<text class="sm" x="535" y="182" text-anchor="middle">the agent runs it</text>
+
+<rect class="good" x="740" y="92" width="150" height="56" rx="10"/>
+<text class="st goodt" x="815" y="116" text-anchor="middle">Succeeded</text>
+<text class="sm" x="815" y="134" text-anchor="middle">the end</text>
+
+<rect class="bad" x="740" y="188" width="150" height="56" rx="10"/>
+<text class="st badt" x="815" y="212" text-anchor="middle">Failed</text>
+<text class="sm" x="815" y="230" text-anchor="middle">the end</text>
+
+<!-- forward moves -->
+<line class="flow" x1="162" y1="168" x2="248" y2="168" marker-end="url(#arr)"/>
+<text class="who" x="205" y="140" text-anchor="middle">scheduler</text>
+<text class="sm lbl" x="205" y="158" text-anchor="middle">picks a node</text>
+
+<line class="flow" x1="382" y1="168" x2="468" y2="168" marker-end="url(#arr)"/>
+<text class="who" x="425" y="140" text-anchor="middle">agent</text>
+<text class="sm lbl" x="425" y="158" text-anchor="middle">claims it</text>
+
+<line class="flow" x1="602" y1="152" x2="738" y2="122" marker-end="url(#arr)"/>
+<text class="who" x="672" y="116" text-anchor="middle">agent</text>
+<line class="flow" x1="602" y1="184" x2="738" y2="214" marker-end="url(#arr)"/>
+<text class="who" x="672" y="226" text-anchor="middle">agent</text>
+<text class="sm lbl" x="676" y="172" text-anchor="middle">reports how it ended</text>
+
+<!-- back moves (the controller) -->
+<path class="back" d="M300 198 C300 268 130 268 130 200" marker-end="url(#arrw)"/>
+<text class="whoc" x="140" y="274" text-anchor="start">controller · the node died before the start</text>
+<path class="back" d="M520 198 C520 390 80 390 80 200" marker-end="url(#arrw)"/>
+<text class="whoc" x="300" y="368" text-anchor="middle">controller · the node died while it was running</text>
+
+<!-- rules -->
+<rect class="inner" x="20" y="384" width="288" height="170" rx="6"/>
+<text class="h" x="36" y="408">THE NODE NAME</text>
+<text class="s" x="36" y="432">Scheduled, Running, Succeeded and</text>
+<text class="s" x="36" y="450">Failed must name their node.</text>
+<text class="s" x="36" y="474">Pending must name none, so sending</text>
+<text class="m" x="36" y="492">{ "phase": "Pending" }</text>
+<text class="s" x="36" y="510">is enough to clear the old node.</text>
+
+<rect class="inner" x="326" y="384" width="288" height="170" rx="6"/>
+<text class="h" x="342" y="408">THE SAME PHASE IS FINE</text>
+<text class="s" x="342" y="432">Running → Running is allowed.</text>
+<text class="s" x="342" y="456">A repeated write, such as a retry,</text>
+<text class="s" x="342" y="474">does no harm. It still counts as a</text>
+<text class="s" x="342" y="492">change, so the version goes up.</text>
+
+<rect class="inner" x="632" y="384" width="288" height="170" rx="6"/>
+<text class="h badt" x="648" y="408">REFUSED WITH 422</text>
+<text class="s" x="648" y="432">•  Pending → Running (skips the scheduler)</text>
+<text class="s" x="648" y="450">•  Succeeded or Failed → anything</text>
+<text class="s" x="648" y="468">•  Scheduled or Running with no node</text>
+<text class="s" x="648" y="486">•  Pending that names a node</text>
+<text class="sm" x="648" y="512">The reply says which one, and nothing</text>
+<text class="sm" x="648" y="528">changes, not even the version.</text>
+
+<text class="sm" x="20" y="578">Who makes each move is how the programs behave today. The server cannot yet check who is calling.</text>
+</svg>

@@ -1,0 +1,134 @@
+<svg xmlns="http://www.w3.org/2000/svg" xml:space="preserve" width="940" height="840" viewBox="0 0 940 840" role="img" aria-labelledby="t d">
+<title id="t">MiniOrch: version numbers and what each reply means</title>
+<desc id="d">A sequence between the scheduler, the board and another writer. The scheduler reads a job at version 1. Another writer changes it, so it becomes version 2. The scheduler then writes with version 1 and the board answers 409 and changes nothing. In the next round the scheduler reads version 2, writes with version 2, and the board answers 200 and the version becomes 3. A table lists what the replies 200, 400, 404, 409 and 422 mean and what a worker does for each.</desc>
+<style>
+  :root {
+    --bg:#f5f7f6; --fg:#1b2420; --muted:#5a6762; --line:#c8d2cd; --card:#ffffff;
+    --accent:#0e7468; --accent-bg:#e3f1ee; --warm:#8a4b08; --warm-bg:#fbe9c9;
+    --bad:#a5321f; --bad-bg:#fbdcd5;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg:#111715; --fg:#e4ebe8; --muted:#9aa8a2; --line:#33403b; --card:#1a2321;
+      --accent:#4fd1be; --accent-bg:#16302c; --warm:#f2b862; --warm-bg:#3d2f12;
+      --bad:#ff9686; --bad-bg:#44211b;
+    }
+  }
+  .bg   { fill: var(--bg); }
+  text  { fill: var(--fg); font-family: "Segoe UI", system-ui, -apple-system, Arial, sans-serif; white-space: pre; }
+  .title{ font-size: 22px; font-weight: 600; }
+  .sub  { font-size: 13px; fill: var(--muted); }
+  .h    { font-size: 14px; font-weight: 600; }
+  .s    { font-size: 12px; }
+  .sm   { font-size: 12px; fill: var(--muted); }
+  .lbl  { font-size: 12px; paint-order: stroke; stroke: var(--bg); stroke-width: 6px; stroke-linejoin: round; }
+  .m    { font-family: Consolas, "Cascadia Mono", "Courier New", monospace; font-size: 12px; }
+  .mh   { font-family: Consolas, "Cascadia Mono", "Courier New", monospace; font-size: 10px; fill: var(--muted); letter-spacing: .06em; }
+  .bt   { font-size: 13px; font-weight: 600; fill: var(--accent); }
+  .num  { font-family: Consolas, monospace; font-size: 13px; font-weight: 600; }
+  .box  { fill: var(--card); stroke: var(--fg); stroke-width: 1.4; }
+  .desk { fill: var(--accent-bg); stroke: var(--accent); stroke-width: 1.4; }
+  .warn { fill: var(--warm-bg); stroke: var(--warm); stroke-width: 1.2; }
+  .inner{ fill: none; stroke: var(--line); stroke-width: 1.2; }
+  .circ { fill: var(--card); stroke: var(--fg); stroke-width: 1.4; }
+  .life { stroke: var(--line); stroke-width: 1.4; stroke-dasharray: 4 4; }
+  .flow { stroke: var(--muted); stroke-width: 1.6; fill: none; }
+  .back { stroke: var(--muted); stroke-width: 1.4; fill: none; stroke-dasharray: 5 4; }
+  .flowbad  { stroke: var(--bad); stroke-width: 1.8; fill: none; stroke-dasharray: 5 4; }
+  .flowgood { stroke: var(--accent); stroke-width: 1.8; fill: none; stroke-dasharray: 5 4; }
+  .goodt{ fill: var(--accent); font-weight: 600; }
+  .badt { fill: var(--bad); font-weight: 600; }
+  .hlt  { fill: var(--warm); font-weight: 600; }
+  .chip { fill: var(--warm-bg); stroke: var(--warm); stroke-width: 1.2; }
+</style>
+<defs>
+  <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M1 1 L9 5 L1 9 z" fill="#5a6762"/></marker>
+  <marker id="arrbad" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M1 1 L9 5 L1 9 z" fill="#c0412b"/></marker>
+  <marker id="arrgood" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M1 1 L9 5 L1 9 z" fill="#0e9a88"/></marker>
+</defs>
+<rect class="bg" width="940" height="840"/>
+
+<text class="title" x="20" y="34">MiniOrch: version numbers and what each reply means</text>
+<text class="sub" x="20" y="54">A version counts changes. A writer sends back the one it read, and the board refuses the write if the job has moved on.</text>
+
+<!-- headers -->
+<rect class="box" x="65" y="76" width="170" height="38" rx="6"/>
+<text class="h" x="150" y="100" text-anchor="middle">Scheduler</text>
+<rect class="desk" x="375" y="76" width="190" height="38" rx="6"/>
+<text class="bt" x="470" y="100" text-anchor="middle">The board (mo-server)</text>
+<rect class="box" x="695" y="76" width="190" height="38" rx="6"/>
+<text class="h" x="790" y="100" text-anchor="middle">Another writer</text>
+
+<line class="life" x1="150" y1="114" x2="150" y2="500"/>
+<line class="life" x1="470" y1="114" x2="470" y2="500"/>
+<line class="life" x1="790" y1="114" x2="790" y2="500"/>
+
+<!-- step 1 -->
+<circle class="circ" cx="36" cy="150" r="13"/><text class="num" x="36" y="155" text-anchor="middle">1</text>
+<line class="flow" x1="152" y1="150" x2="468" y2="150" marker-end="url(#arr)"/>
+<text class="lbl" x="310" y="144" text-anchor="middle">GET /jobs</text>
+<line class="back" x1="468" y1="176" x2="152" y2="176" marker-end="url(#arr)"/>
+<text class="lbl" x="310" y="170" text-anchor="middle">train-demo · Pending · version 1</text>
+<rect class="inner" x="52" y="186" width="196" height="26" rx="4"/>
+<text class="sm" x="150" y="203" text-anchor="middle">I looked at version 1</text>
+
+<!-- step 2 -->
+<circle class="circ" cx="36" cy="244" r="13"/><text class="num" x="36" y="249" text-anchor="middle">2</text>
+<line class="flow" x1="788" y1="244" x2="472" y2="244" marker-end="url(#arr)"/>
+<text class="lbl" x="630" y="238" text-anchor="middle">changes the same job</text>
+<rect class="chip" x="395" y="258" width="150" height="26" rx="4"/>
+<text class="s hlt" x="470" y="275" text-anchor="middle">version is now 2</text>
+
+<!-- step 3 -->
+<circle class="circ" cx="36" cy="322" r="13"/><text class="num" x="36" y="327" text-anchor="middle">3</text>
+<line class="flow" x1="152" y1="322" x2="468" y2="322" marker-end="url(#arr)"/>
+<text class="lbl" x="310" y="316" text-anchor="middle">PUT {Scheduled, node-1, version: 1}</text>
+<line class="flowbad" x1="468" y1="350" x2="152" y2="350" marker-end="url(#arrbad)"/>
+<text class="lbl badt" x="310" y="344" text-anchor="middle">409 · changed since you read it</text>
+<text class="sm" x="310" y="368" text-anchor="middle">nothing was written; the scheduler skips the job</text>
+
+<!-- step 4 -->
+<circle class="circ" cx="36" cy="410" r="13"/><text class="num" x="36" y="415" text-anchor="middle">4</text>
+<line class="flow" x1="152" y1="410" x2="468" y2="410" marker-end="url(#arr)"/>
+<text class="lbl" x="310" y="404" text-anchor="middle">next round: GET /jobs  →  version 2</text>
+<line class="flow" x1="152" y1="446" x2="468" y2="446" marker-end="url(#arr)"/>
+<text class="lbl" x="310" y="440" text-anchor="middle">PUT {Scheduled, node-1, version: 2}</text>
+<line class="flowgood" x1="468" y1="474" x2="152" y2="474" marker-end="url(#arrgood)"/>
+<text class="lbl goodt" x="310" y="468" text-anchor="middle">200 · written, version is now 3</text>
+
+<!-- notes -->
+<rect class="desk" x="20" y="516" width="900" height="44" rx="6"/>
+<text class="s" x="470" y="535" text-anchor="middle">The board compares the two numbers inside one lock, in one step: nobody can slip in between the check and the change.</text>
+<text class="sm" x="470" y="551" text-anchor="middle">That is why a job that goes Pending → Scheduled → Pending is still caught: its phase looks the same, but its version moved on.</text>
+
+<rect class="box" x="20" y="574" width="900" height="46" rx="6"/>
+<text class="s" x="36" y="594"><tspan class="hlt">Version 0, or no version, means "do not check".</tspan> Real versions start at 1, so 0 can never be a real one.</text>
+<text class="sm" x="36" y="610">A person with curl can leave it out. The scheduler always sends the version it read, and the agent will too.</text>
+
+<!-- reply table -->
+<rect class="inner" x="20" y="640" width="900" height="176" rx="6"/>
+<text class="h" x="36" y="664">WHAT EACH REPLY MEANS</text>
+<text class="mh" x="36" y="686">CODE</text>
+<text class="mh" x="96" y="686">MEANING</text>
+<text class="mh" x="500" y="686">WHAT A WORKER DOES</text>
+
+<text class="m goodt" x="36" y="710">200</text>
+<text class="s" x="96" y="710">ok, the change was made (the reply shows the new version)</text>
+<text class="s" x="500" y="710">carry on</text>
+
+<text class="m badt" x="36" y="732">400</text>
+<text class="s" x="96" y="732">nonsense: broken JSON, unknown phase, negative version</text>
+<text class="s" x="500" y="732">fix the bug</text>
+
+<text class="m badt" x="36" y="754">404</text>
+<text class="s" x="96" y="754">no such job or node</text>
+<text class="s" x="500" y="754">skip it: it was deleted</text>
+
+<text class="m hlt" x="36" y="776">409</text>
+<text class="s" x="96" y="776">out of date (stale version); on POST: the name already exists</text>
+<text class="s" x="500" y="776">read again and decide again</text>
+
+<text class="m badt" x="36" y="798">422</text>
+<text class="s" x="96" y="798">not allowed: Succeeded → Running, Running with no node</text>
+<text class="s" x="500" y="798">a bug: never retry the same move</text>
+</svg>

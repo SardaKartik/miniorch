@@ -1,0 +1,151 @@
+<svg xmlns="http://www.w3.org/2000/svg" xml:space="preserve" width="940" height="890" viewBox="0 0 940 890" role="img" aria-labelledby="t d">
+<title id="t">MiniOrch: what the agent's brain decides</title>
+<desc id="d">The agent's brain, Decide, takes four inputs: the node name, the jobs on the board, the jobs this agent's runner is running, and the results that finished but have not been reported. It goes through three pages. Page 1 looks at jobs on this node on the board: a Scheduled job that is not running is claimed, and a Running job that is not in the runner and has no waiting result is lost and reported Failed. Page 2 looks at waiting results: if the job is still Running on this node the outcome is reported, otherwise the result is dropped. Page 3 looks at the runner's jobs: any job that is no longer this node's is stopped. A worked example shows the answer for six jobs.</desc>
+<style>
+  :root {
+    --bg:#f5f7f6; --fg:#1b2420; --muted:#5a6762; --line:#c8d2cd; --card:#ffffff;
+    --accent:#0e7468; --accent-bg:#e3f1ee; --warm:#8a4b08; --warm-bg:#fbe9c9;
+    --bad:#a5321f; --bad-bg:#fbdcd5;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg:#111715; --fg:#e4ebe8; --muted:#9aa8a2; --line:#33403b; --card:#1a2321;
+      --accent:#4fd1be; --accent-bg:#16302c; --warm:#f2b862; --warm-bg:#3d2f12;
+      --bad:#ff9686; --bad-bg:#44211b;
+    }
+  }
+  .bg   { fill: var(--bg); }
+  text  { fill: var(--fg); font-family: "Segoe UI", system-ui, -apple-system, Arial, sans-serif; white-space: pre; }
+  .title{ font-size: 22px; font-weight: 600; }
+  .sub  { font-size: 13px; fill: var(--muted); }
+  .h    { font-size: 14px; font-weight: 600; }
+  .s    { font-size: 12px; }
+  .sm   { font-size: 12px; fill: var(--muted); }
+  .m    { font-family: Consolas, "Cascadia Mono", "Courier New", monospace; font-size: 12px; }
+  .mh   { font-family: Consolas, "Cascadia Mono", "Courier New", monospace; font-size: 10px; fill: var(--muted); letter-spacing: .06em; }
+  .bt   { font-size: 13px; font-weight: 600; fill: var(--accent); }
+  .box  { fill: var(--card); stroke: var(--fg); stroke-width: 1.4; }
+  .desk { fill: var(--accent-bg); stroke: var(--accent); stroke-width: 1.4; }
+  .warn { fill: var(--warm-bg); stroke: var(--warm); stroke-width: 1.2; }
+  .inner{ fill: var(--card); stroke: var(--line); stroke-width: 1; }
+  .flow { stroke: var(--muted); stroke-width: 1.6; fill: none; }
+  .goodt{ fill: var(--accent); font-weight: 600; }
+  .badt { fill: var(--bad); font-weight: 600; }
+  .hlt  { fill: var(--warm); font-weight: 600; }
+</style>
+<defs><marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M1 1 L9 5 L1 9 z" fill="#5a6762"/></marker></defs>
+<rect class="bg" width="940" height="890"/>
+
+<text class="title" x="20" y="34">MiniOrch: what the agent's brain decides</text>
+<text class="sub" x="20" y="54">Decide compares what the board says with what this agent is really doing. When the two disagree, it acts.</text>
+
+<!-- inputs -->
+<rect class="box" x="20" y="76" width="210" height="90" rx="6"/>
+<text class="h" x="36" y="98">node</text>
+<text class="s" x="36" y="118">the name of my machine</text>
+<text class="m" x="36" y="138">"node-1"</text>
+<text class="sm" x="36" y="156">the brain is for one node</text>
+
+<rect class="desk" x="250" y="76" width="210" height="90" rx="6"/>
+<text class="bt" x="266" y="98">jobs</text>
+<text class="s" x="266" y="118">from the BOARD (the server)</text>
+<text class="s" x="266" y="136">name · phase · node · version</text>
+<text class="sm" x="266" y="156">what the server believes</text>
+
+<rect class="box" x="480" y="76" width="210" height="90" rx="6"/>
+<text class="h" x="496" y="98">running</text>
+<text class="s" x="496" y="118">from my RUNNER</text>
+<text class="s" x="496" y="136">names of jobs it has going</text>
+<text class="sm" x="496" y="156">what I am really doing</text>
+
+<rect class="box" x="710" y="76" width="210" height="90" rx="6"/>
+<text class="h" x="726" y="98">finished</text>
+<text class="s" x="726" y="118">from my own list</text>
+<text class="s" x="726" y="136">results not yet reported</text>
+<text class="sm" x="726" y="156">ended here, server not told</text>
+
+<line class="flow" x1="125" y1="168" x2="125" y2="194" marker-end="url(#arr)"/>
+<line class="flow" x1="355" y1="168" x2="355" y2="194" marker-end="url(#arr)"/>
+<line class="flow" x1="585" y1="168" x2="585" y2="194" marker-end="url(#arr)"/>
+<line class="flow" x1="815" y1="168" x2="815" y2="194" marker-end="url(#arr)"/>
+
+<rect class="desk" x="20" y="196" width="900" height="40" rx="6"/>
+<text class="bt" x="470" y="221" text-anchor="middle">Decide(node, jobs, running, finished)   →   a list of actions</text>
+
+<line class="flow" x1="164" y1="238" x2="164" y2="262" marker-end="url(#arr)"/>
+<line class="flow" x1="470" y1="238" x2="470" y2="262" marker-end="url(#arr)"/>
+<line class="flow" x1="776" y1="238" x2="776" y2="262" marker-end="url(#arr)"/>
+
+<!-- page 1 -->
+<rect class="box" x="20" y="264" width="288" height="198" rx="6"/>
+<text class="h" x="36" y="288">PAGE 1 · my jobs on the board</text>
+<text class="s" x="36" y="314">Scheduled to me, not in my runner</text>
+<text class="s goodt" x="36" y="332">→ Claim  (with the version read)</text>
+<text class="s" x="36" y="360">Running on me, not in my runner,</text>
+<text class="s" x="36" y="376">and no result waiting for it</text>
+<text class="s badt" x="36" y="394">→ Report Failed  (it is lost)</text>
+<text class="s" x="36" y="422">anything else</text>
+<text class="sm" x="36" y="440">→ nothing to do</text>
+
+<!-- page 2 -->
+<rect class="box" x="326" y="264" width="288" height="198" rx="6"/>
+<text class="h" x="342" y="288">PAGE 2 · my waiting results</text>
+<text class="s" x="342" y="314">the board says: still Running on me</text>
+<text class="s goodt" x="342" y="332">→ Report its outcome</text>
+<text class="sm" x="342" y="348">Succeeded or Failed, with the version</text>
+<text class="s" x="342" y="376">anything else: sent back to Pending,</text>
+<text class="s" x="342" y="392">deleted, moved, or already finished</text>
+<text class="s hlt" x="342" y="410">→ Drop the result  (it is stale)</text>
+<text class="sm" x="342" y="438">never overwrite someone else's work</text>
+
+<!-- page 3 -->
+<rect class="box" x="632" y="264" width="288" height="198" rx="6"/>
+<text class="h" x="648" y="288">PAGE 3 · jobs in my runner</text>
+<text class="s" x="648" y="314">the board says: still mine</text>
+<text class="s" x="648" y="330">(Scheduled or Running on my node)</text>
+<text class="sm" x="648" y="348">→ leave it going</text>
+<text class="s" x="648" y="376">anything else: sent back, deleted,</text>
+<text class="s" x="648" y="392">moved, or already finished</text>
+<text class="s hlt" x="648" y="410">→ Stop it</text>
+<text class="sm" x="648" y="438">Stop acts on the runner's timer;</text>
+<text class="sm" x="648" y="454">Drop acts on the waiting list</text>
+
+<!-- the subtle bit -->
+<rect class="warn" x="20" y="484" width="900" height="76" rx="6"/>
+<text class="s hlt" x="36" y="508">Why page 1 asks "is a result waiting?"</text>
+<text class="s" x="36" y="528">The runner forgets a job the moment it ends, but the board still says Running until the report arrives.</text>
+<text class="s" x="36" y="546">Without that check, a job that SUCCEEDED would look lost and be reported Failed.</text>
+
+<!-- worked example -->
+<rect class="inner" x="20" y="584" width="900" height="260" rx="6"/>
+<text class="h" x="36" y="608">Worked example  (this agent is node-1)</text>
+
+<text class="mh" x="36" y="634">THE BOARD</text>
+<text class="m" x="36" y="656">A  Scheduled  node-1  v2</text>
+<text class="m" x="36" y="676">B  Running    node-1  v3</text>
+<text class="m" x="36" y="696">C  Running    node-1  v4</text>
+<text class="m" x="36" y="716">D  Running    node-1  v5</text>
+<text class="m" x="36" y="736">E  Pending    —       v1</text>
+<text class="m" x="36" y="756">F  Running    node-2  v6</text>
+
+<text class="mh" x="270" y="634">MY RUNNER (running)</text>
+<text class="m" x="270" y="656">[ B, E ]</text>
+<text class="mh" x="270" y="696">WAITING RESULTS (finished)</text>
+<text class="m" x="270" y="718">D → Succeeded</text>
+<text class="m" x="270" y="738">G → Failed</text>
+
+<text class="mh" x="520" y="634">THE BRAIN ANSWERS</text>
+<text class="m goodt" x="520" y="656">Claim A (v2)</text>
+<text class="s" x="710" y="656">page 1: scheduled to me, not started</text>
+<text class="m badt" x="520" y="682">Report C Failed (v4)</text>
+<text class="s" x="710" y="682">page 1: running on me, but lost</text>
+<text class="m goodt" x="520" y="708">Report D Succeeded (v5)</text>
+<text class="s" x="710" y="708">page 2: result waiting, still mine</text>
+<text class="m hlt" x="520" y="734">Drop G</text>
+<text class="s" x="710" y="734">page 2: G is not on the board</text>
+<text class="m hlt" x="520" y="760">Stop E</text>
+<text class="s" x="710" y="760">page 3: E went back to Pending</text>
+
+<text class="sm" x="36" y="800">B is left alone (running normally), D is not "lost" (its result is waiting), and F belongs to node-2.</text>
+<text class="sm" x="36" y="820">The brain only decides. The hands carry the actions out with HTTP calls and keep the results until the server answers.</text>
+</svg>

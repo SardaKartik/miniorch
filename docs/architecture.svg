@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="920" height="625" viewBox="0 0 920 625" role="img" aria-labelledby="t d">
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="640" viewBox="0 0 920 640" role="img" aria-labelledby="t d">
 <title id="t">MiniOrch: who talks to whom</title>
-<desc id="d">Four workers (you with the mo CLI, the scheduler, the agent on each node and the controller) each connect only to the mo-server front desk, which connects to the board that holds jobs and nodes. No worker connects directly to another worker.</desc>
+<desc id="d">Four workers (you with the mo CLI, the scheduler, the agent on each node and the controller) each connect only to the mo-server front desk, which connects to the board that holds jobs and nodes, each with a version number. No worker connects directly to another worker. The CLI, server, store and scheduler are built; the agent has its heartbeat, brain and pretend runner built and its job-running hands still to build; the controller is still to build.</desc>
 <style>
   :root {
     --bg:#f5f7f6; --fg:#1b2420; --muted:#5a6762; --line:#c8d2cd; --card:#ffffff;
@@ -29,6 +29,7 @@
   .num  { font-family: Consolas, monospace; font-size: 13px; font-weight: 600; }
   .tagt { font-family: Consolas, monospace; font-size: 11px; fill: var(--accent); }
   .box  { fill: var(--card); stroke: var(--fg); stroke-width: 1.4; }
+  .part { stroke: var(--accent); stroke-width: 1.8; }
   .todo { stroke-dasharray: 5 4; }
   .desk { fill: var(--accent-bg); stroke: var(--accent); stroke-width: 1.4; }
   .board{ fill: var(--accent-bg); stroke: var(--accent); stroke-width: 1.4; }
@@ -46,7 +47,7 @@
   .cutt { fill: var(--bad); font-size: 13px; font-weight: 600; }
 </style>
 <defs><marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M1 1 L9 5 L1 9 z" fill="#5a6762"/></marker></defs>
-<rect class="bg" width="920" height="625"/>
+<rect class="bg" width="920" height="640"/>
 
 <text class="title" x="20" y="34">MiniOrch: who talks to whom</text>
 <text class="sub" x="20" y="54">Every arrow goes through the front desk. There is no arrow between two workers.</text>
@@ -57,8 +58,10 @@
 <line class="flow" x1="805" y1="132" x2="805" y2="227" marker-start="url(#arr)" marker-end="url(#arr)"/>
 <line class="flow" x1="460" y1="284" x2="460" y2="328" marker-start="url(#arr)" marker-end="url(#arr)"/>
 <text class="lbl" x="115" y="184" text-anchor="middle">create · read · delete</text>
-<text class="lbl" x="345" y="184" text-anchor="middle">read Pending jobs → write node</text>
-<text class="lbl" x="575" y="184" text-anchor="middle">register · heartbeat · Running</text>
+<text class="lbl" x="345" y="178" text-anchor="middle">read jobs and nodes</text>
+<text class="lbl" x="345" y="192" text-anchor="middle">write node + version</text>
+<text class="lbl" x="575" y="178" text-anchor="middle">register · heartbeat</text>
+<text class="lbl" x="575" y="192" text-anchor="middle">Running · result + version</text>
 <text class="lbl" x="805" y="184" text-anchor="middle">read nodes → write NotReady</text>
 <text class="lbl" x="474" y="310">read / write, one lock</text>
 <rect class="box" x="20" y="20" width="190" height="110" rx="6"/>
@@ -66,18 +69,18 @@
 <text class="s" x="36" y="66">create, read and delete</text>
 <text class="s" x="36" y="82">jobs from the terminal</text>
 <text class="w" x="36" y="120">writes: spec</text>
-<rect class="box todo" x="250" y="20" width="190" height="110" rx="6"/>
+<rect class="box" x="250" y="20" width="190" height="110" rx="6"/>
 <text class="h" x="266" y="44">Scheduler</text>
 <text class="s" x="266" y="66">finds Pending jobs,</text>
 <text class="s" x="266" y="82">picks a node that has</text>
 <text class="s" x="266" y="98">free GPUs</text>
-<text class="w" x="266" y="120">writes: job's node</text>
-<rect class="box todo" x="480" y="20" width="190" height="110" rx="6"/>
+<text class="w" x="266" y="120">writes: node, Scheduled</text>
+<rect class="box part" x="480" y="20" width="190" height="110" rx="6"/>
 <text class="h" x="496" y="44">Agent · on each node</text>
 <text class="s" x="496" y="66">registers the machine,</text>
 <text class="s" x="496" y="82">sends heartbeats,</text>
-<text class="s" x="496" y="98">runs its own jobs</text>
-<text class="w" x="496" y="120">writes: node, Running</text>
+<text class="s" x="496" y="98">brain built, hands next</text>
+<text class="w" x="496" y="120">writes: Running, result</text>
 <rect class="box todo" x="710" y="20" width="190" height="110" rx="6"/>
 <text class="h" x="726" y="44">Controller</text>
 <text class="s" x="726" y="66">notices silent nodes</text>
@@ -86,37 +89,45 @@
 <text class="w" x="726" y="120">writes: phase</text>
 <rect class="desk" x="20" y="228" width="880" height="56" rx="6"/>
 <text class="bt" x="460" y="251" text-anchor="middle">mo-server · the front desk</text>
-<text class="s" x="460" y="270" text-anchor="middle">checks every request, sets the status, saves it to the board</text>
+<text class="s" x="460" y="270" text-anchor="middle">checks every request, refuses stale writes (409) and illegal moves (422), saves to the board</text>
 <rect class="board" x="140" y="330" width="640" height="170" rx="8"/>
 <text class="bt" x="160" y="354">The board · store (etcd in Kubernetes)</text>
 <rect class="inner" x="160" y="366" width="290" height="118" rx="4"/>
 <text class="mh" x="175" y="382">JOBS</text>
 <text class="mh" x="175" y="400">NAME</text>
-<text class="mh" x="270" y="400">PHASE</text>
-<text class="mh" x="355" y="400">NODE</text>
+<text class="mh" x="255" y="400">PHASE</text>
+<text class="mh" x="330" y="400">NODE</text>
+<text class="mh" x="400" y="400">VER</text>
 <text class="m" x="175" y="424">train-demo</text>
-<text class="m" x="270" y="424">Pending</text>
-<text class="m" x="355" y="424">—</text>
+<text class="m" x="255" y="424">Pending</text>
+<text class="m" x="330" y="424">—</text>
+<text class="m" x="400" y="424">1</text>
 <text class="m" x="175" y="444">eval-run</text>
-<text class="m" x="270" y="444">Running</text>
-<text class="m" x="355" y="444">node-1</text>
+<text class="m" x="255" y="444">Running</text>
+<text class="m" x="330" y="444">node-1</text>
+<text class="m" x="400" y="444">3</text>
 <rect class="inner" x="470" y="366" width="290" height="118" rx="4"/>
 <text class="mh" x="485" y="382">NODES</text>
 <text class="mh" x="485" y="400">NAME</text>
-<text class="mh" x="555" y="400">GPUS</text>
-<text class="mh" x="600" y="400">STATUS</text>
-<text class="mh" x="675" y="400">BEAT</text>
+<text class="mh" x="545" y="400">GPUS</text>
+<text class="mh" x="590" y="400">STATUS</text>
+<text class="mh" x="655" y="400">BEAT</text>
+<text class="mh" x="715" y="400">VER</text>
 <text class="m" x="485" y="424">node-1</text>
-<text class="m" x="555" y="424">4</text>
-<text class="m" x="600" y="424">Ready</text>
-<text class="m" x="675" y="424">2s ago</text>
+<text class="m" x="545" y="424">4</text>
+<text class="m" x="590" y="424">Ready</text>
+<text class="m" x="655" y="424">2s ago</text>
+<text class="m" x="715" y="424">9</text>
 <text class="m" x="485" y="444">node-2</text>
-<text class="m" x="555" y="444">4</text>
-<text class="m" x="600" y="444">Ready</text>
-<text class="m" x="675" y="444">3s ago</text>
+<text class="m" x="545" y="444">4</text>
+<text class="m" x="590" y="444">Ready</text>
+<text class="m" x="655" y="444">3s ago</text>
+<text class="m" x="715" y="444">7</text>
 </g>
-<rect class="box" x="20" y="596" width="26" height="14" rx="3"/>
-<text class="sub" x="54" y="608">built (Part A)</text>
-<rect class="box todo" x="150" y="596" width="26" height="14" rx="3"/>
-<text class="sub" x="184" y="608">still to build (Part B)</text>
+<rect class="box" x="20" y="611" width="26" height="14" rx="3"/>
+<text class="sub" x="54" y="623">built</text>
+<rect class="box part" x="110" y="611" width="26" height="14" rx="3"/>
+<text class="sub" x="144" y="623">partly built (agent: brain and runner done, hands next)</text>
+<rect class="box todo" x="490" y="611" width="26" height="14" rx="3"/>
+<text class="sub" x="524" y="623">still to build</text>
 </svg>

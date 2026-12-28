@@ -290,10 +290,18 @@ warning (not an error) and decided again next round.
 The decision logic is a plain function (`internal/scheduler`) with no network code. The
 `mo-scheduler` program is the thin part that reads the board and writes the answers back.
 
-Diagrams are in [`docs/`](docs): [`architecture.svg`](docs/architecture.svg) (who talks to
-whom), [`job-lifecycle.svg`](docs/job-lifecycle.svg) (a job from `Pending` to done) and
-[`ingress.svg`](docs/ingress.svg) (a Kubernetes Ingress explainer, relevant to the later
-serving phase).
+Diagrams are in [`docs/`](docs). Open them in a browser or the VS Code preview; they follow
+your light or dark theme.
+
+| Diagram | What it shows |
+|---|---|
+| [`architecture.svg`](docs/architecture.svg) | who talks to whom, what is built and what is still to build |
+| [`scheduler-agent.svg`](docs/scheduler-agent.svg) | inside the scheduler and the agent: the brain that decides, the hands that talk to the server, the runner and the waiting results |
+| [`agent-brain.svg`](docs/agent-brain.svg) | the agent's three-page checklist (`Decide`), with a worked example |
+| [`job-phases.svg`](docs/job-phases.svg) | the allowed phase moves, who makes each one, and what is refused with `422` |
+| [`versions.svg`](docs/versions.svg) | how a stale write is refused (`409`), and what each reply code means |
+| [`job-lifecycle.svg`](docs/job-lifecycle.svg) | the life of one job as the board changes, including a node dying |
+| [`ingress.svg`](docs/ingress.svg) | a Kubernetes Ingress explainer, relevant to the later serving phase |
 
 ## Testing
 

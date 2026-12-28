@@ -54,8 +54,8 @@
 <circle class="circ" cx="40" cy="116" r="15"/>
 <text class="num" x="40" y="121" text-anchor="middle">0</text>
 <text class="h" x="72" y="121">Agents start on node-1 and node-2</text>
-<rect class="tag" x="851" y="104" width="69" height="22" rx="11" stroke-dasharray="4 3"/>
-<text class="tagt" x="885.5" y="119" text-anchor="middle">Part B2</text>
+<rect class="tag tagb" x="796" y="104" width="124" height="22" rx="11"/>
+<text class="tagt" x="858" y="119" text-anchor="middle">Part B2 · built</text>
 <text class="d" x="72" y="146">Each agent registers its machine (4 GPUs), then sends a heartbeat every few seconds.</text>
 <text class="d" x="72" y="163">That heartbeat is the only way anyone knows the machine is alive.</text>
 <rect class="inner" x="72" y="182" width="330" height="76" rx="4"/>
@@ -120,8 +120,8 @@
 <circle class="circ" cx="40" cy="476" r="15"/>
 <text class="num" x="40" y="481" text-anchor="middle">2</text>
 <text class="h" x="72" y="481">Scheduler</text>
-<rect class="tag" x="851" y="464" width="69" height="22" rx="11" stroke-dasharray="4 3"/>
-<text class="tagt" x="885.5" y="479" text-anchor="middle">Part B3</text>
+<rect class="tag tagb" x="796" y="464" width="124" height="22" rx="11"/>
+<text class="tagt" x="858" y="479" text-anchor="middle">Part B3 · built</text>
 <text class="d" x="72" y="506">Finds a job with no node. Both machines have free GPUs, so it picks node-1 and writes that name on the job.</text>
 <text class="d" x="72" y="523">It starts nothing. It only writes a note.</text>
 <rect class="inner" x="72" y="542" width="330" height="76" rx="4"/>
@@ -150,9 +150,9 @@
 <circle class="circ" cx="40" cy="656" r="15"/>
 <text class="num" x="40" y="661" text-anchor="middle">3</text>
 <text class="h" x="72" y="661">Agent on node-1</text>
-<rect class="tag" x="851" y="644" width="69" height="22" rx="11" stroke-dasharray="4 3"/>
-<text class="tagt" x="885.5" y="659" text-anchor="middle">Part B4</text>
-<text class="d" x="72" y="686">Sees a job with its own machine name on it, starts it, and writes Running.</text>
+<rect class="tag" x="764" y="644" width="156" height="22" rx="11" stroke-dasharray="4 3"/>
+<text class="tagt" x="842" y="659" text-anchor="middle">Part B4 · brain built</text>
+<text class="d" x="72" y="686">Sees a job with its own machine name on it, claims it (writes Running), starts it, and writes how it ended.</text>
 <text class="d" x="72" y="703">This is the only worker that touches a real process.</text>
 <rect class="inner" x="72" y="722" width="330" height="76" rx="4"/>
 <text class="mh" x="86" y="738">JOBS</text>
