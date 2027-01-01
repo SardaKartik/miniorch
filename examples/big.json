@@ -1,0 +1,1 @@
+{ "name": "big-job", "spec": { "image": "pytorch", "gpus": 8, "priority": 1 } }

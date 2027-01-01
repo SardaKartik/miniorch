@@ -127,6 +127,19 @@ takes `--job-duration` and then ends `Succeeded` or `Failed` by chance. You can 
 go run ./cmd/mo-agent --name node-1 --gpus 4 --job-duration 10s --fail-rate 0.3 --seed 42
 ```
 
+A job that fits nowhere simply waits. `examples/big.json` needs 8 GPUs, so while the only
+machine is `node-1` (4 GPUs) it stays `Pending`. Start a bigger machine and it is scheduled
+and run:
+
+```bash
+./mo create -f examples/big.json                      # stays Pending: no node has 8 GPUs
+go run ./cmd/mo-agent --name node-big --gpus 8        # a bigger machine: the job is scheduled and run
+```
+
+(`examples/node-big.json` is the same 8-GPU machine as a form, for
+`./mo create node -f examples/node-big.json`. The scheduler will then give it jobs, but with
+no agent on it nothing runs them.)
+
 To see what the controller will one day have to fix, start a job with a long duration
 (`--job-duration 60s`), then stop the agent with Ctrl+C while it is `Running`: the job stays
 `Running` on a node that is gone. All flags: `mo-agent --name --gpus --server --interval
@@ -412,7 +425,8 @@ internal/
   scheduler/     the scheduling decisions (pure logic, no network)
   agent/         the agent's decisions: claim, report, stop, drop (pure logic, no network)
   runner/        the pretend job runner: timers, and where the endings come from
-examples/        sample forms (job.json, node.json, bad.json is an invalid one)
+examples/        sample forms (job.json, node.json; big.json and node-big.json are an 8-GPU
+                 job and machine for the "does not fit" demo; bad.json is an invalid one)
 docs/            diagrams
 scripts/         smoke.ps1, the end-to-end check
 ```
