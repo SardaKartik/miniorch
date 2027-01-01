@@ -19,6 +19,11 @@
 #     must give a waiting job a node. This part is skipped (with a message) if Go
 #     is not installed, or if the board already holds Pending jobs of your own,
 #     because a running scheduler would place those too.
+#   - the real mo-agent program: agents are started with short pretend jobs, and a
+#     job must go Running and then Succeeded or Failed by itself; a job the board
+#     says is Running on an agent that was "restarted" is reported Failed; and the
+#     scheduler and an agent together take a job from Pending all the way to
+#     Succeeded. Skipped in the same cases as the scheduler part.
 
 param(
     [string]$BaseUrl = "http://localhost:8000"
@@ -144,9 +149,31 @@ $schedNode = New-BodyFile "sched-node.json" '{"name":"smoke-node-sched","spec":{
 $schedJob  = New-BodyFile "sched-job.json"  '{"name":"smoke-sched-job","spec":{"image":"pytorch","gpus":37,"priority":5}}'
 $schedBig  = New-BodyFile "sched-big.json"  '{"name":"smoke-sched-big","spec":{"image":"pytorch","gpus":1000,"priority":1}}'
 
+# Bodies for the agent checks. The jobs are handed to an agent's node by hand, the
+# way the scheduler would (Pending -> Scheduled on that node). The odd number 41
+# (GPUs of the chain node and job) makes sure only our own node can take the job.
+$agJobOk     = New-BodyFile "ag-job-ok.json"     '{"name":"smoke-agent-job-ok","spec":{"image":"pytorch","gpus":0,"priority":1}}'
+$agJobFail   = New-BodyFile "ag-job-fail.json"   '{"name":"smoke-agent-job-fail","spec":{"image":"pytorch","gpus":0,"priority":1}}'
+$agJobLost   = New-BodyFile "ag-job-lost.json"   '{"name":"smoke-agent-job-lost","spec":{"image":"pytorch","gpus":0,"priority":1}}'
+$agSchedOk   = New-BodyFile "ag-sched-ok.json"   '{"phase":"Scheduled","node":"smoke-agent-ok"}'
+$agSchedFail = New-BodyFile "ag-sched-fail.json" '{"phase":"Scheduled","node":"smoke-agent-fail"}'
+$agSchedLost = New-BodyFile "ag-sched-lost.json" '{"phase":"Scheduled","node":"smoke-agent-restart"}'
+$agRunLost   = New-BodyFile "ag-run-lost.json"   '{"phase":"Running","node":"smoke-agent-restart"}'
+$chainNode   = New-BodyFile "chain-node.json"    '{"name":"smoke-node-chain","spec":{"gpus":41}}'
+$chainJob    = New-BodyFile "chain-job.json"     '{"name":"smoke-chain-job","spec":{"image":"pytorch","gpus":41,"priority":5}}'
+
 # Remove leftovers from an earlier run that was interrupted.
-foreach ($n in "smoke-node-a", "smoke-node-b", "smoke-node-cpu", "smoke-node-ver", "smoke-node-sched") { Send "DELETE" "/nodes/$n" $null | Out-Null }
-foreach ($j in "smoke-job", "smoke-ver-job", "smoke-rules-job", "smoke-sched-job", "smoke-sched-big") { Send "DELETE" "/jobs/$j" $null | Out-Null }
+foreach ($n in "smoke-node-a", "smoke-node-b", "smoke-node-cpu", "smoke-node-ver", "smoke-node-sched", "smoke-agent-ok", "smoke-agent-fail", "smoke-agent-restart", "smoke-node-chain") { Send "DELETE" "/nodes/$n" $null | Out-Null }
+foreach ($j in "smoke-job", "smoke-ver-job", "smoke-rules-job", "smoke-sched-job", "smoke-sched-big", "smoke-agent-job-ok", "smoke-agent-job-fail", "smoke-agent-job-lost", "smoke-chain-job") { Send "DELETE" "/jobs/$j" $null | Out-Null }
+
+# Read a whole text file. A file that is missing or EMPTY gives "" (and not $null, which
+# would break a later .Trim()): a program that printed nothing is a normal case.
+function Read-Text($path) {
+    if (-not (Test-Path $path)) { return "" }
+    $text = Get-Content $path -Raw
+    if ($null -eq $text) { return "" }
+    return [string]$text
+}
 
 # Keep asking for a path until its reply contains some text, or give up after a
 # number of seconds. Used to wait for the scheduler, which works on a timer.
@@ -373,6 +400,125 @@ if (-not $goCmd) {
     }
 }
 
+# --- The agent, for real -----------------------------------------------------
+# The agent registers its machine, sends heartbeats, and looks after the jobs given to
+# it. There is no real job to run yet, so each job is pretended: it takes a few seconds
+# and then ends Succeeded or Failed. Here the fail rate is 0 (always succeeds) or 1
+# (always fails), so every check is exact.
+Write-Host ""
+Write-Host "Agent (the real mo-agent program)" -ForegroundColor Cyan
+
+if (-not $goCmd) {
+    Write-Host "SKIP  Go is not installed, so the agent cannot be built" -ForegroundColor Yellow
+} elseif ($others.Count -gt 0) {
+    Write-Host ("SKIP  the board has " + $others.Count + " Pending job(s) of your own; the agents register nodes that a scheduler could fill") -ForegroundColor Yellow
+} else {
+    $repoRoot   = Split-Path -Parent $PSScriptRoot
+    $agentExe   = Join-Path $tmp "mo-agent.exe"
+
+    Push-Location $repoRoot
+    & go build -o $agentExe ./cmd/mo-agent
+    $builtAgent = ($LASTEXITCODE -eq 0)
+    Pop-Location
+    Assert "go build ./cmd/mo-agent" $builtAgent
+
+    # The chain check also needs the scheduler. The scheduler part above already built it,
+    # so reuse that one, and build it only if it is not there.
+    $chainSched = Join-Path $tmp "mo-scheduler.exe"
+    if (-not (Test-Path $chainSched)) {
+        Push-Location $repoRoot
+        & go build -o $chainSched ./cmd/mo-scheduler
+        Pop-Location
+    }
+    $builtSched = (Test-Path $chainSched)
+
+    # Start one agent with short clocks. Its messages go to two files we read afterwards.
+    function Start-Agent($name, $gpus, $failRate, $outFile, $errFile) {
+        return Start-Process -FilePath $agentExe -PassThru -WindowStyle Hidden `
+            -RedirectStandardOutput $outFile -RedirectStandardError $errFile `
+            -ArgumentList @("--name", $name, "--gpus", "$gpus", "--server", $BaseUrl,
+                            "--interval", "500ms", "--job-interval", "200ms",
+                            "--job-duration", "2s", "--fail-rate", "$failRate", "--seed", "1")
+    }
+
+    if ($builtAgent) {
+        $okOut   = Join-Path $tmp "agent-ok-out.txt";   $okErr   = Join-Path $tmp "agent-ok-err.txt"
+        $failOut = Join-Path $tmp "agent-fail-out.txt"; $failErr = Join-Path $tmp "agent-fail-err.txt"
+        $rsOut   = Join-Path $tmp "agent-rs-out.txt";   $rsErr   = Join-Path $tmp "agent-rs-err.txt"
+        $procs = @()
+        try {
+            # Two jobs handed to two agent nodes, and a job that a "restarted" agent will find.
+            Check "create a job for the agent that always succeeds"        (Send "POST" "/jobs" $agJobOk) 201 '"phase":"Pending"'
+            Check "  hand it to that agent's node (as the scheduler would)" (Send "PUT" "/jobs/smoke-agent-job-ok/status" $agSchedOk) 200 '"version":2}'
+            Check "create a job for the agent that always fails"           (Send "POST" "/jobs" $agJobFail) 201 '"phase":"Pending"'
+            Check "  hand it to that agent's node"                          (Send "PUT" "/jobs/smoke-agent-job-fail/status" $agSchedFail) 200 '"version":2}'
+            # The restart case: the board says Running on a node whose agent has not started yet,
+            # so when it starts it knows nothing about the job.
+            Check "create a job that the board says is Running on a node with no agent yet" (Send "POST" "/jobs" $agJobLost) 201 '"version":1}'
+            Check "  Pending -> Scheduled"                                  (Send "PUT" "/jobs/smoke-agent-job-lost/status" $agSchedLost) 200 '"version":2}'
+            Check "  Scheduled -> Running"                                  (Send "PUT" "/jobs/smoke-agent-job-lost/status" $agRunLost) 200 '"version":3}'
+
+            $procs += Start-Agent "smoke-agent-ok"      1 0 $okOut $okErr
+            $procs += Start-Agent "smoke-agent-fail"    1 1 $failOut $failErr
+            $procs += Start-Agent "smoke-agent-restart" 1 0 $rsOut $rsErr
+
+            # The job that should succeed: Scheduled -> Running -> Succeeded, by itself.
+            $running = Wait-For "/jobs/smoke-agent-job-ok" '"phase":"Running"' 10
+            Check "the agent claims its job: Running, version 3"            $running 200 '"version":3}'
+            $done = Wait-For "/jobs/smoke-agent-job-ok" '"phase":"Succeeded"' 15
+            Check "  about 2 seconds later it is Succeeded, version 4"      $done 200 '"version":4}'
+            Check "  and it still names its node"                           (Send "GET" "/jobs/smoke-agent-job-ok" $null) 200 '"node":"smoke-agent-ok"'
+
+            # The job that should fail.
+            $failed = Wait-For "/jobs/smoke-agent-job-fail" '"phase":"Failed"' 15
+            Check "a job on the agent with fail rate 1 ends Failed, version 4" $failed 200 '"version":4}'
+
+            # The restarted agent reports the job it lost as Failed.
+            $lost = Wait-For "/jobs/smoke-agent-job-lost" '"phase":"Failed"' 15
+            Check "a job the board says is Running here, but the agent knows nothing about, is reported Failed" $lost 200 '"version":4}'
+
+            # The node itself: registered by the agent, and heartbeating the whole time.
+            Check "the agent registered its node, and it is Ready"          (Send "GET" "/nodes/smoke-agent-ok" $null) 200 '"phase":"Ready"'
+            Check "  heartbeats kept flowing while the job ran (the node's version moved on)" (Send "GET" "/nodes/smoke-agent-ok" $null) 200 '"lastHeartbeat"' '"version":1}'
+        } finally {
+            foreach ($p in $procs) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
+        }
+        Start-Sleep -Milliseconds 300
+
+        # What the agents said.
+        $okText   = Read-Text $okOut
+        $failText = Read-Text $failOut
+        $rsText   = Read-Text $rsOut
+        $okWarn   = Read-Text $okErr
+        Assert "the agent printed that it claimed and then reported its job" ($okText.Contains('claimed job "smoke-agent-job-ok"') -and $okText.Contains('reported job "smoke-agent-job-ok" as Succeeded'))
+        Assert "the failing agent printed that it reported Failed"           ($failText.Contains('reported job "smoke-agent-job-fail" as Failed'))
+        Assert "the restarted agent printed that it reported the lost job Failed" ($rsText.Contains('reported job "smoke-agent-job-lost" as Failed'))
+        Assert "a normal run printed no warnings"                            ($okWarn.Trim() -eq "")
+
+        # The whole chain: you create a job; the scheduler gives it a node; the agent runs it.
+        if ($builtSched) {
+            $chOut = Join-Path $tmp "chain-agent-out.txt"; $chErr = Join-Path $tmp "chain-agent-err.txt"
+            $scOut = Join-Path $tmp "chain-sched-out.txt"; $scErr = Join-Path $tmp "chain-sched-err.txt"
+            $procs = @()
+            try {
+                Check "register a 41-GPU node for the whole chain"          (Send "POST" "/nodes" $chainNode) 201 '"phase":"Ready"'
+                Check "create a job that needs 41 GPUs"                     (Send "POST" "/jobs" $chainJob) 201 '"version":1}'
+                $procs += Start-Process -FilePath $chainSched -PassThru -WindowStyle Hidden `
+                    -RedirectStandardOutput $scOut -RedirectStandardError $scErr `
+                    -ArgumentList @("--server", $BaseUrl, "--interval", "300ms")
+                $procs += Start-Agent "smoke-node-chain" 41 0 $chOut $chErr
+
+                $chain = Wait-For "/jobs/smoke-chain-job" '"phase":"Succeeded"' 20
+                Check "the scheduler and the agent together took the job from Pending to Succeeded" $chain 200 '"phase":"Succeeded"'
+                Check "  on the chain node, after exactly three changes (version 4)" (Send "GET" "/jobs/smoke-chain-job" $null) 200 '"node":"smoke-node-chain"'
+                Check "  version 4: Scheduled, Running, Succeeded"           (Send "GET" "/jobs/smoke-chain-job" $null) 200 '"version":4}'
+            } finally {
+                foreach ($p in $procs) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
+            }
+        }
+    }
+}
+
 # --- Jobs: delete ------------------------------------------------------------
 Write-Host ""
 Write-Host "Jobs: delete" -ForegroundColor Cyan
@@ -380,8 +526,8 @@ Check "DELETE /jobs/smoke-job -> 204"                       (Send "DELETE" "/job
 Check "DELETE /jobs/smoke-job (again) -> 404"               (Send "DELETE" "/jobs/smoke-job" $null) 404 "job not found"
 
 # --- Clean up what is left ---------------------------------------------------
-foreach ($n in "smoke-node-b", "smoke-node-cpu", "smoke-node-ver", "smoke-node-sched") { Send "DELETE" "/nodes/$n" $null | Out-Null }
-foreach ($j in "smoke-ver-job", "smoke-rules-job", "smoke-sched-job", "smoke-sched-big") { Send "DELETE" "/jobs/$j" $null | Out-Null }
+foreach ($n in "smoke-node-b", "smoke-node-cpu", "smoke-node-ver", "smoke-node-sched", "smoke-agent-ok", "smoke-agent-fail", "smoke-agent-restart", "smoke-node-chain") { Send "DELETE" "/nodes/$n" $null | Out-Null }
+foreach ($j in "smoke-ver-job", "smoke-rules-job", "smoke-sched-job", "smoke-sched-big", "smoke-agent-job-ok", "smoke-agent-job-fail", "smoke-agent-job-lost", "smoke-chain-job") { Send "DELETE" "/jobs/$j" $null | Out-Null }
 Remove-Item -Recurse -Force $tmp
 
 # --- Result ------------------------------------------------------------------
@@ -391,5 +537,5 @@ if ($fail -eq 0) {
     Write-Host ("ALL " + $total + " CHECKS PASSED") -ForegroundColor Green
     exit 0
 }
-Write-Host ($fail + " of " + $total + " CHECKS FAILED") -ForegroundColor Red
+Write-Host ("$fail of $total CHECKS FAILED") -ForegroundColor Red
 exit 1

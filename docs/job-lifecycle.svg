@@ -150,8 +150,8 @@
 <circle class="circ" cx="40" cy="656" r="15"/>
 <text class="num" x="40" y="661" text-anchor="middle">3</text>
 <text class="h" x="72" y="661">Agent on node-1</text>
-<rect class="tag" x="764" y="644" width="156" height="22" rx="11" stroke-dasharray="4 3"/>
-<text class="tagt" x="842" y="659" text-anchor="middle">Part B4 · brain built</text>
+<rect class="tag tagb" x="796" y="644" width="124" height="22" rx="11"/>
+<text class="tagt" x="858" y="659" text-anchor="middle">Part B4 · built</text>
 <text class="d" x="72" y="686">Sees a job with its own machine name on it, claims it (writes Running), starts it, and writes how it ended.</text>
 <text class="d" x="72" y="703">This is the only worker that touches a real process.</text>
 <rect class="inner" x="72" y="722" width="330" height="76" rx="4"/>

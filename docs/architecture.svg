@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="920" height="640" viewBox="0 0 920 640" role="img" aria-labelledby="t d">
 <title id="t">MiniOrch: who talks to whom</title>
-<desc id="d">Four workers (you with the mo CLI, the scheduler, the agent on each node and the controller) each connect only to the mo-server front desk, which connects to the board that holds jobs and nodes, each with a version number. No worker connects directly to another worker. The CLI, server, store and scheduler are built; the agent has its heartbeat, brain and pretend runner built and its job-running hands still to build; the controller is still to build.</desc>
+<desc id="d">Four workers (you with the mo CLI, the scheduler, the agent on each node and the controller) each connect only to the mo-server front desk, which connects to the board that holds jobs and nodes, each with a version number. No worker connects directly to another worker. The CLI, server, store, scheduler and agent are built (the agent runs pretend jobs for now); only the controller is still to build.</desc>
 <style>
   :root {
     --bg:#f5f7f6; --fg:#1b2420; --muted:#5a6762; --line:#c8d2cd; --card:#ffffff;
@@ -75,11 +75,11 @@
 <text class="s" x="266" y="82">picks a node that has</text>
 <text class="s" x="266" y="98">free GPUs</text>
 <text class="w" x="266" y="120">writes: node, Scheduled</text>
-<rect class="box part" x="480" y="20" width="190" height="110" rx="6"/>
+<rect class="box" x="480" y="20" width="190" height="110" rx="6"/>
 <text class="h" x="496" y="44">Agent · on each node</text>
 <text class="s" x="496" y="66">registers the machine,</text>
-<text class="s" x="496" y="82">sends heartbeats,</text>
-<text class="s" x="496" y="98">brain built, hands next</text>
+<text class="s" x="496" y="82">sends heartbeats, runs</text>
+<text class="s" x="496" y="98">its jobs (pretend for now)</text>
 <text class="w" x="496" y="120">writes: Running, result</text>
 <rect class="box todo" x="710" y="20" width="190" height="110" rx="6"/>
 <text class="h" x="726" y="44">Controller</text>
@@ -126,8 +126,6 @@
 </g>
 <rect class="box" x="20" y="611" width="26" height="14" rx="3"/>
 <text class="sub" x="54" y="623">built</text>
-<rect class="box part" x="110" y="611" width="26" height="14" rx="3"/>
-<text class="sub" x="144" y="623">partly built (agent: brain and runner done, hands next)</text>
-<rect class="box todo" x="490" y="611" width="26" height="14" rx="3"/>
-<text class="sub" x="524" y="623">still to build</text>
+<rect class="box todo" x="120" y="611" width="26" height="14" rx="3"/>
+<text class="sub" x="154" y="623">still to build</text>
 </svg>

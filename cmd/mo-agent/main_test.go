@@ -77,7 +77,19 @@ func deadServerURL() string {
 
 // testConfig is a normal set of agent settings, pointed at the given server.
 func testConfig(serverURL string) config {
-	return config{name: "node-1", gpus: 4, server: serverURL, interval: time.Second}
+	return config{
+		name:     "node-1",
+		gpus:     4,
+		server:   serverURL,
+		interval: time.Second,
+
+		// The job settings. The job clock is set to an hour, so in the heartbeat tests
+		// it never rings and only heartbeats happen. A test about jobs sets its own
+		// (short) jobInterval.
+		jobInterval: time.Hour,
+		jobDuration: 10 * time.Second,
+		failRate:    0, // every pretend job succeeds, unless a test says otherwise
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -518,7 +530,7 @@ func startCountingServer(t *testing.T) (*httptest.Server, *atomic.Int64) {
 	return srv, &beats
 }
 
-// runLoopFor starts heartbeatLoop in the background, lets it run for the given
+// runLoopFor starts agentLoop in the background, lets it run for the given
 // time, then raises the stop sign. It returns what the loop printed, and whether
 // the loop actually returned (it must, once told to stop).
 func runLoopFor(t *testing.T, cfg config, howLong time.Duration) (out, errOut string, returned bool) {
@@ -528,7 +540,7 @@ func runLoopFor(t *testing.T, cfg config, howLong time.Duration) (out, errOut st
 	done := make(chan struct{}) // closed when the loop returns
 
 	go func() {
-		heartbeatLoop(ctx, cfg, &outBuf, &errBuf)
+		agentLoop(ctx, cfg, newWorker(cfg), &outBuf, &errBuf)
 		close(done)
 	}()
 
@@ -656,7 +668,7 @@ func TestHeartbeatLoopRecoversWhenServerReturns(t *testing.T) {
 	var out, errOut bytes.Buffer
 	done := make(chan struct{})
 	go func() {
-		heartbeatLoop(ctx, cfg, &out, &errOut)
+		agentLoop(ctx, cfg, newWorker(cfg), &out, &errOut)
 		close(done)
 	}()
 
@@ -947,7 +959,7 @@ func TestLoopRecoversFromServerRestart(t *testing.T) {
 	var out, errOut bytes.Buffer
 	done := make(chan struct{})
 	go func() {
-		heartbeatLoop(ctx, cfg, &out, &errOut)
+		agentLoop(ctx, cfg, newWorker(cfg), &out, &errOut)
 		close(done)
 	}()
 

@@ -3,9 +3,11 @@
 A small, Kubernetes-style orchestrator for GPU jobs and LLM serving, written in Go.
 
 > **Status: early, and growing.** The "board" is built and tested (API server, store, the
-> `mo` command), and so are two workers: the node agent (registers a machine and sends
-> heartbeats) and the scheduler (gives waiting jobs a node). Running jobs and the controller
-> are next. See [Status](#status) for exactly what works today.
+> `mo` command), and so are two workers: the scheduler (gives waiting jobs a node) and the
+> node agent (registers a machine, sends heartbeats, and runs the jobs given to it). A job
+> now goes from `Pending` to `Succeeded` or `Failed` by itself. The jobs are **pretend** for
+> now: there is no real container yet. The controller is next. See [Status](#status) for
+> exactly what works today.
 
 ## What it is
 
@@ -35,10 +37,10 @@ It aims to handle two kinds of workloads:
 | Node last-seen time, set at registration and by each heartbeat | done |
 | Heartbeat route (`POST /nodes/{name}/heartbeat`) | done |
 | Agent `mo-agent`: registers a node, sends heartbeats, retries until the server is up, re-registers if the server forgets it | done |
+| Agent runs jobs: claims a `Scheduled` job, runs it (a pretend job, for now), and reports `Succeeded` or `Failed`; reports a job it lost as `Failed`; stops a job that was taken away | done |
 | Scheduler `mo-scheduler`: gives each `Pending` job a node with enough free GPUs (best fit, highest priority first) | done |
-| Version numbers: every job and node has a `version`; a write based on old information is refused with `409` | done (the scheduler uses it; the agent will when it runs jobs) |
+| Version numbers: every job and node has a `version`; a write based on old information is refused with `409` | done (the scheduler and the agent use it; the controller will) |
 | Job phase rules: a job may only move along the legal path (`Pending` -> `Scheduled` -> `Running` -> `Succeeded` / `Failed`); anything else is refused with `422` | done (who makes each move is a convention for now) |
-| Agent runs the jobs given to it and reports `Running` / `Succeeded` / `Failed` | next |
 | Controller (silent node becomes `NotReady`, its jobs go back to `Pending`) | planned |
 | Persistent store, watch, job queue and priorities | planned |
 | Model serving (vLLM router, autoscaler) | planned |
@@ -85,25 +87,50 @@ node-1   4      Ready
 Keep `mo-server` running, then start each of these in its own terminal:
 
 ```bash
-go run ./cmd/mo-agent --name node-1 --gpus 4      # a machine with 4 GPUs: registers, then heartbeats
+go run ./cmd/mo-agent --name node-1 --gpus 4      # a machine with 4 GPUs: registers, heartbeats, runs its jobs
 go run ./cmd/mo-scheduler                         # looks at the board every 2 seconds
 ```
 
-Create some jobs and watch them get a node:
+Create a job and watch it go from start to finish by itself:
 
 ```bash
 ./mo create -f examples/job.json
-./mo get job train-demo
-# {"name":"train-demo", ... "status":{"phase":"Scheduled","node":"node-1"},"version":2}
+./mo get jobs            # run it again every second or two
 ```
 
-The `version` went from 1 to 2 because the scheduler changed the job (see
-[Version numbers](#version-numbers)).
+```
+NAME         IMAGE     GPUS   PRIORITY   PHASE       NODE
+train-demo   pytorch   1      10         Pending     -
+train-demo   pytorch   1      10         Scheduled   node-1     (the scheduler chose a node)
+train-demo   pytorch   1      10         Running     node-1     (the agent claimed it)
+train-demo   pytorch   1      10         Succeeded   node-1     (about 5 seconds later)
+```
+
+`./mo get job train-demo` shows the version too: it is 4 at the end (created, scheduled,
+running, finished). See [Version numbers](#version-numbers).
 
 Both programs stop cleanly with Ctrl+C. Order does not matter: the scheduler can start
 before the agent, and jobs can be created before any node exists. A job that does not fit
-stays `Pending` and is tried again every round. Flags: `mo-agent --name --gpus --server
---interval`, `mo-scheduler --server --interval`.
+stays `Pending` and is tried again every round.
+
+**The jobs are pretend.** There is no real container to run yet, so the agent pretends: a job
+takes `--job-duration` and then ends `Succeeded` or `Failed` by chance. You can steer it:
+
+| Flag | Meaning | Default |
+|---|---|---|
+| `--job-duration` | how long every pretend job takes | `5s` |
+| `--fail-rate` | the chance (0 to 1) that a job fails. `0.5` is a fair coin, `0` always succeeds, `1` always fails | `0.5` |
+| `--seed` | make the endings repeatable: the same seed gives the same endings | not set |
+| `--job-interval` | how often the agent looks at the board for jobs | `1s` |
+
+```bash
+go run ./cmd/mo-agent --name node-1 --gpus 4 --job-duration 10s --fail-rate 0.3 --seed 42
+```
+
+To see what the controller will one day have to fix, start a job with a long duration
+(`--job-duration 60s`), then stop the agent with Ctrl+C while it is `Running`: the job stays
+`Running` on a node that is gone. All flags: `mo-agent --name --gpus --server --interval
+--job-interval --job-duration --fail-rate --seed`, and `mo-scheduler --server --interval`.
 
 ### The forms
 
@@ -230,8 +257,9 @@ silently overwriting the change.
 
 Who uses it: the scheduler reads each job's version from `GET /jobs`, sends it back when it
 assigns the job, and on a `409` skips that job with a warning and tries again next round.
-It keeps nothing between rounds. The agent will do the same when it starts running jobs.
-Heartbeats do not need a version: the agent is the only writer of that field.
+It keeps nothing between rounds. The agent does the same: it claims a job with the version it
+read, and reports its result with the version it read, so a result based on old information
+is refused. Heartbeats do not need a version: the agent is the only writer of that field.
 
 Known limits: the counter is per object and lives in memory, so a deleted and re-created
 job starts again at 1, and a restart of `mo-server` forgets all versions. Kubernetes avoids
@@ -267,7 +295,7 @@ Three rules the design follows:
 | `mo` | Command-line client | kubectl | done |
 | `mo-server` | API, validation | kube-apiserver | done |
 | store | Single source of truth | etcd | done (in memory) |
-| `mo-agent` | Runs on each node: registers it and sends heartbeats (running jobs comes next) | kubelet | done, except running jobs |
+| `mo-agent` | Runs on each node: registers it, sends heartbeats, and runs the jobs given to it (pretend jobs for now) | kubelet | done |
 | `mo-scheduler` | Gives each `Pending` job a node with enough free GPUs | kube-scheduler | done |
 | controller | Marks silent nodes `NotReady`, puts their jobs back to `Pending` | controller-manager | planned |
 | router, autoscaler | Model serving | Service / HPA | planned |
@@ -289,6 +317,42 @@ warning (not an error) and decided again next round.
 
 The decision logic is a plain function (`internal/scheduler`) with no network code. The
 `mo-scheduler` program is the thin part that reads the board and writes the answers back.
+
+### How the agent runs jobs
+
+The agent is split the same way: a **brain** that only decides (`internal/agent`), **hands**
+that talk to the server (`cmd/mo-agent`), and a **runner** that does the running
+(`internal/runner`). Every `--job-interval` the hands read the board, ask the runner what has
+ended, ask the brain what to do, and carry the answers out. The brain goes through three
+pages:
+
+| Page | It looks at | Action |
+|---|---|---|
+| 1. jobs on my node | a job `Scheduled` to me that I am not running | **Claim** it: write `Running` with the version read, and start it only if the server accepts |
+| | a job `Running` on me that I know nothing about (I was restarted) and with no result waiting | **Report** it `Failed` |
+| 2. results waiting to be reported | the job is still `Running` on my node | **Report** how it ended |
+| | anything else (sent back, deleted, moved, already finished) | **Drop** the stale result |
+| 3. jobs in my runner | the board says the job is no longer mine | **Stop** it |
+
+Things worth knowing:
+
+- **Claim first, then start.** If the controller took the job away after the agent read the
+  board, the server answers `409` and the job is never started.
+- **Results are not lost.** A finished job's result stays in a waiting list until the server
+  accepts it, and is retried every round. A `409`, `404` or `422` means the job is no longer
+  ours (or our request was wrong), so that result is dropped instead of retried for ever.
+- **A lost reply is not a second write.** If the server applied a report but the answer never
+  arrived, the next round sees the job already `Succeeded` and drops the result.
+- **The agent never moves a job back to `Pending`.** If it loses a job it reports `Failed`.
+- **Heartbeats are never held up.** The runner only keeps a note of when each pretend job
+  ends and never sleeps, so a job that runs for an hour does not delay a heartbeat. The loop
+  has two clocks (`--interval` for heartbeats, `--job-interval` for jobs) and one worker.
+
+The runner is a small interface (`Start`, `Stop`, `IsRunning`, `Running`, `Collect`). The
+pretend one takes its endings from a function, so tests give it exact endings and the real
+agent gives it a coin. A real runner (containers, vLLM) can replace it without changing the
+agent's logic. See [`docs/scheduler-agent.svg`](docs/scheduler-agent.svg) and
+[`docs/agent-brain.svg`](docs/agent-brain.svg).
 
 Diagrams are in [`docs/`](docs). Open them in a browser or the VS Code preview; they follow
 your light or dark theme.
@@ -313,15 +377,22 @@ make smoke    # live end-to-end checks with curl (start mo-server first; Windows
 
 - Unit tests cover the store (including many goroutines at once, and 50 writers racing to
   change the same job with the same version: exactly one wins), the HTTP routes (including
-  `409` on a stale version, `422` on a move the phase rules refuse), the `mo` CLI, the agent, the scheduler's decisions, and the
-  scheduler program (including a job that changes between its read and its write). Most of
-  these start a real throwaway server.
+  `409` on a stale version, `422` on a move the phase rules refuse), the `mo` CLI, the
+  scheduler's decisions, and the scheduler program (including a job that changes between its
+  read and its write). Most of these start a real throwaway server.
+- The agent is tested in layers: the pretend runner (with a fake clock, so a 60-second job
+  takes no time), the brain (a table of situations, plus stories played in a small simulated
+  world), and the hands against a real throwaway server (a refused claim, a result kept while
+  the server is down, a lost reply, a restart, the controller taking a job away, and the
+  heartbeat still flowing while a one-hour job runs).
 - Tests are checked by breaking the code on purpose and confirming a test fails.
 - `make smoke` sends real HTTP requests to a running server and cleans up after itself. It
   also checks the job phase rules (an illegal move gets `422`), version numbers (a stale
-  write gets `409`) and builds and starts the real
-  `mo-scheduler` for a few seconds to see it place a job. It skips the scheduler part if
-  the board already holds `Pending` jobs of your own, so it never moves them.
+  write gets `409`), and builds and starts the real programs: the `mo-scheduler` must place
+  a job; real `mo-agent`s must take a job to `Succeeded` or `Failed` by themselves (and report
+  a job they lost as `Failed`); and the scheduler and an agent together must take a job from
+  `Pending` all the way to `Succeeded`. It skips those parts if the board already holds
+  `Pending` jobs of your own, so it never moves them. It takes about 40 seconds.
 
 ## Project layout
 
@@ -329,14 +400,18 @@ make smoke    # live end-to-end checks with curl (start mo-server first; Windows
 cmd/
   mo/            the CLI
   mo-server/     the API server
-  mo-agent/      runs on each machine: registers it, sends heartbeats
+  mo-agent/      runs on each machine: registers it, sends heartbeats, runs its jobs
+                 (main.go: settings and the loop; jobs.go: the calls to the server;
+                 work.go: carrying out the brain's actions)
   mo-scheduler/  gives waiting jobs a node
   demo/, race/   small throwaway programs used while learning
 internal/
   api/           the Job and Node types (each with a version)
-  store/         the in-memory board, and the version check
-  server/        the HTTP routes, validation and 409 replies
+  store/         the in-memory board, the version check and the phase rules
+  server/        the HTTP routes, validation, 409 and 422 replies
   scheduler/     the scheduling decisions (pure logic, no network)
+  agent/         the agent's decisions: claim, report, stop, drop (pure logic, no network)
+  runner/        the pretend job runner: timers, and where the endings come from
 examples/        sample forms (job.json, node.json, bad.json is an invalid one)
 docs/            diagrams
 scripts/         smoke.ps1, the end-to-end check
@@ -352,12 +427,14 @@ Planned additions: a controller, and packages for the router and autoscaler.
 - [x] Node last-seen time, and a heartbeat route (the server's clock writes it)
 - [x] A node agent that registers and sends heartbeats
 - [x] Scheduler with GPU tracking (GPUs can be fake for testing)
-- [ ] Agent runs jobs and reports `Running` / `Succeeded` / `Failed`
+- [x] Agent runs jobs and reports `Running` / `Succeeded` / `Failed` (pretend jobs for now)
+- [ ] A real runner (containers, then vLLM) in place of the pretend one
 - [ ] Controller: silent node becomes `NotReady`, its jobs go back to `Pending`
 - [ ] Persistent store (bbolt or SQLite)
 - [ ] Watch (components are notified of changes instead of polling)
 - [x] Version numbers to catch two writers changing the same object (`409` on a stale write; the scheduler uses it)
-- [ ] The agent and controller send versions too (when they start changing jobs)
+- [x] The agent sends versions too (its claim and its result)
+- [ ] The controller sends versions too (when it exists)
 - [x] Rules for which phase changes are allowed (`422` on an illegal move)
 - [ ] Enforce WHO may make each move (the server must first know who is calling)
 - [ ] Retry a `Failed` job a limited number of times, like a Kubernetes Job's `backoffLimit`

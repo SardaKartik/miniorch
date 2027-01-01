@@ -6,6 +6,12 @@
 //
 //	mo-agent --name node-1 --gpus 4
 //	mo-agent --name node-1 --gpus 4 --server http://localhost:8000 --interval 5s
+//
+// It also looks after jobs. There is no real job to run yet, so each job is
+// pretended: it takes --job-duration and then ends Succeeded or Failed by chance
+// (--fail-rate, 0.5 is a fair coin; --seed makes the endings repeatable):
+//
+//	mo-agent --name node-1 --gpus 4 --job-duration 10s --fail-rate 0.3 --seed 42
 package main
 
 import (
@@ -23,6 +29,7 @@ import (
 	"time"
 
 	"github.com/SardaKartik/miniorch/internal/api"
+	"github.com/SardaKartik/miniorch/internal/runner"
 )
 
 // client is the HTTP client the agent uses to talk to the server. Each request
@@ -40,6 +47,14 @@ type config struct {
 	gpus     int           // how many GPUs this machine has
 	server   string        // the mo-server address
 	interval time.Duration // how often to send a heartbeat
+
+	// How the agent looks after jobs. There is no real job to run yet, so a job is
+	// pretended: it takes jobDuration and then ends Succeeded or Failed by chance.
+	jobInterval time.Duration // how often to look for jobs to start, report or stop
+	jobDuration time.Duration // how long every pretend job takes
+	failRate    float64       // the chance, from 0 to 1, that a pretend job fails
+	seed        uint64        // makes the endings repeatable (only used if seeded)
+	seeded      bool          // true when --seed was given
 }
 
 // main is a thin wrapper, the same idea as in mo: plug in the real arguments and
@@ -73,6 +88,14 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fmt.Fprintf(stdout, "agent starting: node=%s gpus=%d server=%s interval=%s\n",
 		cfg.name, cfg.gpus, cfg.server, cfg.interval)
 
+	// How the pretend jobs will behave, so the person running the agent can see it.
+	seedNote := ""
+	if cfg.seeded {
+		seedNote = fmt.Sprintf(", seed %d", cfg.seed)
+	}
+	fmt.Fprintf(stdout, "jobs: looking every %s, each takes %s, fail rate %g%s\n",
+		cfg.jobInterval, cfg.jobDuration, cfg.failRate, seedNote)
+
 	// Register, waiting for the server if it is not up yet.
 	if !registerWithRetry(ctx, cfg, stdout, stderr) {
 		// Ctrl+C was pressed before we ever got registered.
@@ -82,8 +105,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 
 	// Say "I'm alive" once straight away, then keep doing it until Ctrl+C.
 	beat(cfg, stdout, stderr)
-	fmt.Fprintf(stdout, "sending a heartbeat every %s (press Ctrl+C to stop)\n", cfg.interval)
-	heartbeatLoop(ctx, cfg, stdout, stderr)
+	fmt.Fprintf(stdout, "sending a heartbeat every %s and looking at jobs every %s (press Ctrl+C to stop)\n",
+		cfg.interval, cfg.jobInterval)
+	agentLoop(ctx, cfg, newWorker(cfg), stdout, stderr)
 
 	fmt.Fprintln(stdout, "agent stopped")
 	return 0
@@ -104,10 +128,26 @@ func parseFlags(args []string, stderr io.Writer) (config, error) {
 	fs.IntVar(&cfg.gpus, "gpus", 0, "how many GPUs this machine has")
 	fs.StringVar(&cfg.server, "server", "http://localhost:8000", "the mo-server address")
 	fs.DurationVar(&cfg.interval, "interval", 5*time.Second, "how often to send a heartbeat")
+	fs.DurationVar(&cfg.jobInterval, "job-interval", time.Second, "how often to look for jobs to start, report or stop")
+	fs.DurationVar(&cfg.jobDuration, "job-duration", 5*time.Second, "how long every pretend job takes")
+	fs.Float64Var(&cfg.failRate, "fail-rate", 0.5, "the chance (0 to 1) that a pretend job fails")
+	fs.Uint64Var(&cfg.seed, "seed", 0, "make the endings repeatable: the same seed gives the same endings")
 
 	if err := fs.Parse(args); err != nil {
 		return config{}, err
 	}
+
+	// Was --seed given? This must come AFTER Parse: the flags only get their values
+	// when Parse runs, so before it nothing has been "set" yet.
+	//
+	// A seed of 0 is a perfectly good seed, so we cannot treat 0 as "not given".
+	// Visit goes through ONLY the flags that were set on the command line (VisitAll
+	// would go through every flag).
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "seed" {
+			cfg.seeded = true
+		}
+	})
 
 	// Check the values make sense, before we use them.
 	if cfg.name == "" {
@@ -119,7 +159,28 @@ func parseFlags(args []string, stderr io.Writer) (config, error) {
 	if cfg.interval <= 0 {
 		return config{}, errors.New("--interval must be greater than zero")
 	}
+	if cfg.jobInterval <= 0 {
+		return config{}, errors.New("--job-interval must be greater than zero")
+	}
+	if cfg.jobDuration < 0 {
+		return config{}, errors.New("--job-duration must not be negative")
+	}
+	// Written as "not (between 0 and 1)" on purpose. NaN ("not a number") is neither
+	// below 0 nor above 1, so the plainer check "< 0 || > 1" would let it through.
+	if !(cfg.failRate >= 0 && cfg.failRate <= 1) {
+		return config{}, errors.New("--fail-rate must be between 0 and 1")
+	}
 	return cfg, nil
+}
+
+// newDecide builds the function that says how each pretend job ends. With --seed it
+// gives the same endings every time (so a run can be replayed); without it, every run
+// is different.
+func (c config) newDecide() func() string {
+	if c.seeded {
+		return runner.SeededOutcome(c.failRate, c.seed)
+	}
+	return runner.RandomOutcome(c.failRate)
 }
 
 // register tells the server "this machine exists" (POST /nodes).
@@ -242,17 +303,23 @@ func heartbeat(cfg config, stdout io.Writer) error {
 	}
 }
 
-// heartbeatLoop sends a heartbeat every cfg.interval until ctx is cancelled
-// (the user pressed Ctrl+C). It returns only when it is told to stop.
+// agentLoop keeps the agent alive until ctx is cancelled (the user pressed Ctrl+C). It
+// does two things, each on its own clock, in one loop:
 //
-// A failed heartbeat does NOT stop the agent: it prints a warning and tries again
-// at the next tick. A machine should keep trying, not give up because the server
-// was busy for a moment.
-func heartbeatLoop(ctx context.Context, cfg config, stdout, stderr io.Writer) {
-	// The alarm clock. It rings every cfg.interval. Stop it when we leave, so it
-	// does not keep running in the background.
-	ticker := time.NewTicker(cfg.interval)
-	defer ticker.Stop()
+//	every cfg.interval      send a heartbeat ("I'm alive")
+//	every cfg.jobInterval   do one round of job work (start, report, stop)
+//
+// It is ONE worker with two alarm clocks: it never does two things at once. That is
+// safe because nothing in a round waits: the runner only keeps notes about when each
+// pretend job ends, so a long job never holds up a heartbeat.
+func agentLoop(ctx context.Context, cfg config, w *worker, stdout, stderr io.Writer) {
+	// The two alarm clocks. A ticker rings every so often: we receive each ring through
+	// its channel (heartbeats.C and jobRounds.C). Stop them when we leave, so they do
+	// not keep running in the background.
+	heartbeats := time.NewTicker(cfg.interval)
+	defer heartbeats.Stop()
+	jobRounds := time.NewTicker(cfg.jobInterval)
+	defer jobRounds.Stop()
 
 	for {
 		// Wait for whichever happens first.
@@ -260,9 +327,12 @@ func heartbeatLoop(ctx context.Context, cfg config, stdout, stderr io.Writer) {
 		case <-ctx.Done():
 			// The stop sign went up: leave the loop.
 			return
-		case <-ticker.C:
-			// The alarm rang: send a heartbeat (and cope with any trouble).
+		case <-heartbeats.C:
 			beat(cfg, stdout, stderr)
+		case now := <-jobRounds.C:
+			// The alarm hands us the time it rang. We pass it on as "now", so the
+			// runner can tell which pretend jobs have ended.
+			w.round(now, stdout, stderr)
 		}
 	}
 }
