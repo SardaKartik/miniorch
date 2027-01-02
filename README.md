@@ -3,11 +3,12 @@
 A small, Kubernetes-style orchestrator for GPU jobs and LLM serving, written in Go.
 
 > **Status: early, and growing.** The "board" is built and tested (API server, store, the
-> `mo` command), and so are two workers: the scheduler (gives waiting jobs a node) and the
-> node agent (registers a machine, sends heartbeats, and runs the jobs given to it). A job
-> now goes from `Pending` to `Succeeded` or `Failed` by itself. The jobs are **pretend** for
-> now: there is no real container yet. The controller is next. See [Status](#status) for
-> exactly what works today.
+> `mo` command), and so are the three workers: the scheduler (gives waiting jobs a node), the
+> node agent (registers a machine, sends heartbeats, and runs the jobs given to it) and the
+> controller (notices a machine that went silent and takes its jobs back). A job goes from
+> `Pending` to `Succeeded` or `Failed` by itself, and **if its machine dies it is rescued and
+> finished on another one**. The jobs are **pretend** for now: there is no real container
+> yet. See [Status](#status) for exactly what works today.
 
 ## What it is
 
@@ -39,9 +40,9 @@ It aims to handle two kinds of workloads:
 | Agent `mo-agent`: registers a node, sends heartbeats, retries until the server is up, re-registers if the server forgets it | done |
 | Agent runs jobs: claims a `Scheduled` job, runs it (a pretend job, for now), and reports `Succeeded` or `Failed`; reports a job it lost as `Failed`; stops a job that was taken away | done |
 | Scheduler `mo-scheduler`: gives each `Pending` job a node with enough free GPUs (best fit, highest priority first) | done |
-| Version numbers: every job and node has a `version`; a write based on old information is refused with `409` | done (the scheduler and the agent use it; the controller will) |
+| Version numbers: every job and node has a `version`; a write based on old information is refused with `409` | done (the scheduler, the agent and the controller all use it) |
 | Job phase rules: a job may only move along the legal path (`Pending` -> `Scheduled` -> `Running` -> `Succeeded` / `Failed`); anything else is refused with `422` | done (who makes each move is a convention for now) |
-| Controller (silent node becomes `NotReady`, its jobs go back to `Pending`) | planned |
+| Controller `mo-controller`: marks a node `NotReady` once it has been silent for too long (by the server's own clock), then sends its unfinished jobs back to `Pending` so the scheduler can place them again | done |
 | Persistent store, watch, job queue and priorities | planned |
 | Model serving (vLLM router, autoscaler) | planned |
 
@@ -82,13 +83,14 @@ node-1   4      Ready
 
 `mo` is a snapshot of the code when you built it. After changing `cmd/mo`, build it again.
 
-### Try the agent and the scheduler
+### Try the agent, the scheduler and the controller
 
 Keep `mo-server` running, then start each of these in its own terminal:
 
 ```bash
 go run ./cmd/mo-agent --name node-1 --gpus 4      # a machine with 4 GPUs: registers, heartbeats, runs its jobs
 go run ./cmd/mo-scheduler                         # looks at the board every 2 seconds
+go run ./cmd/mo-controller                        # watches the heartbeats (see "Watch a dead machine get rescued")
 ```
 
 Create a job and watch it go from start to finish by itself:
@@ -109,7 +111,7 @@ train-demo   pytorch   1      10         Succeeded   node-1     (about 5 seconds
 `./mo get job train-demo` shows the version too: it is 4 at the end (created, scheduled,
 running, finished). See [Version numbers](#version-numbers).
 
-Both programs stop cleanly with Ctrl+C. Order does not matter: the scheduler can start
+These programs stop cleanly with Ctrl+C. Order does not matter: the scheduler can start
 before the agent, and jobs can be created before any node exists. A job that does not fit
 stays `Pending` and is tried again every round.
 
@@ -140,10 +142,40 @@ go run ./cmd/mo-agent --name node-big --gpus 8        # a bigger machine: the jo
 `./mo create node -f examples/node-big.json`. The scheduler will then give it jobs, but with
 no agent on it nothing runs them.)
 
-To see what the controller will one day have to fix, start a job with a long duration
-(`--job-duration 60s`), then stop the agent with Ctrl+C while it is `Running`: the job stays
-`Running` on a node that is gone. All flags: `mo-agent --name --gpus --server --interval
---job-interval --job-duration --fail-rate --seed`, and `mo-scheduler --server --interval`.
+### Watch a dead machine get rescued
+
+This is the part that used to end with a job stuck for ever. Start the server, then in their
+own terminals two machines, the scheduler and the controller:
+
+```bash
+go run ./cmd/mo-agent --name node-1 --gpus 4 --job-duration 30s
+go run ./cmd/mo-agent --name node-2 --gpus 4 --job-duration 30s
+go run ./cmd/mo-scheduler
+go run ./cmd/mo-controller
+```
+
+Create a job, wait until it is `Running`, then press **Ctrl+C in the terminal of the agent it
+is running on** (the machine "dies"). Run `./mo get jobs` and `./mo get nodes` every few
+seconds:
+
+```
+NAME         IMAGE     GPUS   PRIORITY   PHASE       NODE
+train-demo   pytorch   1      10         Running     node-1     the machine dies here
+train-demo   pytorch   1      10         Running     node-1     ~20 seconds of silence: node-1 is marked NotReady
+train-demo   pytorch   1      10         Pending     -          the controller took the job back
+train-demo   pytorch   1      10         Scheduled   node-2     the scheduler chose the other machine
+train-demo   pytorch   1      10         Running     node-2     and its agent runs it
+train-demo   pytorch   1      10         Succeeded   node-2     rescued
+```
+
+`mo get nodes` shows `node-1` as `NotReady` the whole time. Nobody told any program that
+`node-1` had died: the controller noticed that its heartbeats stopped, and each program did its
+own small job. For a quicker demo use `mo-controller --node-timeout 6s` with agents started
+with `--interval 1s`.
+
+All flags: `mo-agent --name --gpus --server --interval --job-interval --job-duration
+--fail-rate --seed`, `mo-scheduler --server --interval`, and `mo-controller --server
+--interval --node-timeout`.
 
 ### The forms
 
@@ -272,7 +304,10 @@ Who uses it: the scheduler reads each job's version from `GET /jobs`, sends it b
 assigns the job, and on a `409` skips that job with a warning and tries again next round.
 It keeps nothing between rounds. The agent does the same: it claims a job with the version it
 read, and reports its result with the version it read, so a result based on old information
-is refused. Heartbeats do not need a version: the agent is the only writer of that field.
+is refused. The controller does too: it marks a node with the version it read (so a heartbeat
+that arrived a moment earlier is not overwritten), and it sends a job back with the version it
+read (so a result the agent has just reported is not overwritten). Heartbeats do not need a
+version: the agent is the only writer of that field.
 
 Known limits: the counter is per object and lives in memory, so a deleted and re-created
 job starts again at 1, and a restart of `mo-server` forgets all versions. Kubernetes avoids
@@ -285,7 +320,7 @@ persistent store comes later.
    mo (CLI) ---------+
    mo-scheduler -----+
    mo-agent ---------+--->  mo-server (front desk)  --->  store (the board)
-   controller -------+      (controller: planned)
+   mo-controller ----+
 ```
 
 Everyone talks only to the front desk. Workers never talk to each other: they read and
@@ -310,7 +345,7 @@ Three rules the design follows:
 | store | Single source of truth | etcd | done (in memory) |
 | `mo-agent` | Runs on each node: registers it, sends heartbeats, and runs the jobs given to it (pretend jobs for now) | kubelet | done |
 | `mo-scheduler` | Gives each `Pending` job a node with enough free GPUs | kube-scheduler | done |
-| controller | Marks silent nodes `NotReady`, puts their jobs back to `Pending` | controller-manager | planned |
+| `mo-controller` | Marks silent nodes `NotReady`, puts their jobs back to `Pending` | controller-manager (node controller) | done |
 | router, autoscaler | Model serving | Service / HPA | planned |
 
 ### How the scheduler decides
@@ -367,14 +402,57 @@ agent gives it a coin. A real runner (containers, vLLM) can replace it without c
 agent's logic. See [`docs/scheduler-agent.svg`](docs/scheduler-agent.svg) and
 [`docs/agent-brain.svg`](docs/agent-brain.svg).
 
+### How the controller works
+
+The controller is the manager. It is split like the others: a **brain** that only decides
+(`internal/controller`) and **hands** that talk to the server (`cmd/mo-controller`). It keeps
+nothing between rounds: every `--interval` it reads the board, asks the brain, and writes.
+The brain has two pages:
+
+| Page | It looks at | Action |
+|---|---|---|
+| 1. silent nodes | a `Ready` node whose last heartbeat is older than `--node-timeout` (or that never sent one) | **MarkNotReady** |
+| 2. the jobs of dead nodes | a `Scheduled` or `Running` job whose node is `NotReady`, or is not on the board at all | **SendBack**: the job goes to `Pending`, with no node |
+
+`Pending`, `Succeeded` and `Failed` jobs are never touched. `MarkNotReady` only stops the
+scheduler from giving the node **new** jobs; `SendBack` takes the jobs it **already holds** away.
+A job goes back to `Pending` (not `Failed`) because the machine failed, not the job.
+
+Things worth knowing:
+
+- **A job waits one round.** Page 2 acts only on nodes the board already says are `NotReady`,
+  never on one marked in the same round. The scheduler must never see a dead node that still
+  looks `Ready`, and if the mark is refused (a heartbeat arrived at the last second, so `409`),
+  the node stays `Ready` and its jobs stay where they are.
+- **It uses the server's clock.** The server stamps each heartbeat with its own clock, so the
+  controller takes "now" from the server's `Date` header (and falls back to its own clock if
+  the header is missing). A machine with a wrong clock can therefore not make a node look dead.
+- **Jobs are read before nodes.** A machine can register and be given a job a moment later.
+  Reading the nodes second means a node a job points at was already there, so a brand new
+  machine never looks deleted.
+- **If a read fails, it does nothing that round.** Carrying on with an empty list would make
+  every node look deleted and send every job back.
+- **Versions everywhere.** Each write carries the version it read. A `409` is a warning and
+  the next round decides again; a `422` is a bug and is never retried.
+- **A node that starts waving again is `Ready` again by itself**: the server does that on every
+  heartbeat, so the controller has nothing to undo. The agent on it stops any job that is no
+  longer its own.
+
+Known limits: a machine that is cut off from the network but still alive looks dead, so its job
+may run on two machines for a while (the versions keep the two results from clashing; this is
+the same in Kubernetes). The controller takes jobs back as soon as the node is marked; Kubernetes
+waits about five minutes first. `--node-timeout` should be several times the agent's
+`--interval`, or healthy nodes will look dead. See [`docs/controller.svg`](docs/controller.svg).
+
 Diagrams are in [`docs/`](docs). Open them in a browser or the VS Code preview; they follow
 your light or dark theme.
 
 | Diagram | What it shows |
 |---|---|
-| [`architecture.svg`](docs/architecture.svg) | who talks to whom, what is built and what is still to build |
+| [`architecture.svg`](docs/architecture.svg) | who talks to whom (everything shown is built) |
 | [`scheduler-agent.svg`](docs/scheduler-agent.svg) | inside the scheduler and the agent: the brain that decides, the hands that talk to the server, the runner and the waiting results |
 | [`agent-brain.svg`](docs/agent-brain.svg) | the agent's three-page checklist (`Decide`), with a worked example |
+| [`controller.svg`](docs/controller.svg) | inside the controller: its two pages, its two safety rules, and a rescue round by round |
 | [`job-phases.svg`](docs/job-phases.svg) | the allowed phase moves, who makes each one, and what is refused with `422` |
 | [`versions.svg`](docs/versions.svg) | how a stale write is refused (`409`), and what each reply code means |
 | [`job-lifecycle.svg`](docs/job-lifecycle.svg) | the life of one job as the board changes, including a node dying |
@@ -398,14 +476,23 @@ make smoke    # live end-to-end checks with curl (start mo-server first; Windows
   world), and the hands against a real throwaway server (a refused claim, a result kept while
   the server is down, a lost reply, a restart, the controller taking a job away, and the
   heartbeat still flowing while a one-hour job runs).
+- The controller is tested the same way: its brain with tables of situations (the edges of the
+  timeout, a node that never heartbeated, deleted nodes) and stories in a simulated world (a
+  node dies and its job is rescued by the scheduler, a heartbeat at the last second, the same
+  action arriving twice); and its program against a real throwaway server (each reply, a
+  failed read that must do nothing, the jobs read before the nodes, and a server whose clock
+  disagrees with ours).
 - Tests are checked by breaking the code on purpose and confirming a test fails.
 - `make smoke` sends real HTTP requests to a running server and cleans up after itself. It
   also checks the job phase rules (an illegal move gets `422`), version numbers (a stale
   write gets `409`), and builds and starts the real programs: the `mo-scheduler` must place
   a job; real `mo-agent`s must take a job to `Succeeded` or `Failed` by themselves (and report
-  a job they lost as `Failed`); and the scheduler and an agent together must take a job from
-  `Pending` all the way to `Succeeded`. It skips those parts if the board already holds
-  `Pending` jobs of your own, so it never moves them. It takes about 40 seconds.
+  a job they lost as `Failed`); the scheduler and an agent together must take a job from
+  `Pending` all the way to `Succeeded`; and finally **two agents, a scheduler and a
+  controller**: a job starts running on one agent, that agent is killed, and the job must be
+  rescued and finished by the other one. It skips those parts if the board already holds
+  `Pending` jobs of your own (and the controller part also if it holds any node of yours), so it
+  never moves them. It takes one to two minutes, depending on the machine.
 
 ## Project layout
 
@@ -417,6 +504,9 @@ cmd/
                  (main.go: settings and the loop; jobs.go: the calls to the server;
                  work.go: carrying out the brain's actions)
   mo-scheduler/  gives waiting jobs a node
+  mo-controller/ marks silent machines NotReady and sends their jobs back
+                 (main.go: settings and the loop; server.go: the calls to the server;
+                 round.go: one round)
   demo/, race/   small throwaway programs used while learning
 internal/
   api/           the Job and Node types (each with a version)
@@ -425,13 +515,14 @@ internal/
   scheduler/     the scheduling decisions (pure logic, no network)
   agent/         the agent's decisions: claim, report, stop, drop (pure logic, no network)
   runner/        the pretend job runner: timers, and where the endings come from
+  controller/    the controller's decisions: mark a node NotReady, send a job back (pure logic)
 examples/        sample forms (job.json, node.json; big.json and node-big.json are an 8-GPU
                  job and machine for the "does not fit" demo; bad.json is an invalid one)
 docs/            diagrams
 scripts/         smoke.ps1, the end-to-end check
 ```
 
-Planned additions: a controller, and packages for the router and autoscaler.
+Planned additions: packages for the router and autoscaler.
 
 ## Roadmap
 
@@ -443,12 +534,13 @@ Planned additions: a controller, and packages for the router and autoscaler.
 - [x] Scheduler with GPU tracking (GPUs can be fake for testing)
 - [x] Agent runs jobs and reports `Running` / `Succeeded` / `Failed` (pretend jobs for now)
 - [ ] A real runner (containers, then vLLM) in place of the pretend one
-- [ ] Controller: silent node becomes `NotReady`, its jobs go back to `Pending`
+- [x] Controller: silent node becomes `NotReady`, its jobs go back to `Pending`
+- [ ] A delay before a dead node's jobs are taken back (Kubernetes waits about five minutes), so a short network glitch does not move jobs
 - [ ] Persistent store (bbolt or SQLite)
 - [ ] Watch (components are notified of changes instead of polling)
 - [x] Version numbers to catch two writers changing the same object (`409` on a stale write; the scheduler uses it)
 - [x] The agent sends versions too (its claim and its result)
-- [ ] The controller sends versions too (when it exists)
+- [x] The controller sends versions too (its mark and its send-back)
 - [x] Rules for which phase changes are allowed (`422` on an illegal move)
 - [ ] Enforce WHO may make each move (the server must first know who is calling)
 - [ ] Retry a `Failed` job a limited number of times, like a Kubernetes Job's `backoffLimit`

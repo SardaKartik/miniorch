@@ -183,8 +183,8 @@
 <circle class="circ" cx="40" cy="890" r="15"/>
 <text class="num" x="40" y="895" text-anchor="middle">4</text>
 <text class="h" x="72" y="895">Nobody says anything</text>
-<rect class="tag" x="851" y="878" width="69" height="22" rx="11" stroke-dasharray="4 3"/>
-<text class="tagt" x="885.5" y="893" text-anchor="middle">Part B5</text>
+<rect class="tag tagb" x="796" y="878" width="124" height="22" rx="11"/>
+<text class="tagt" x="858" y="893" text-anchor="middle">Part B5 · built</text>
 <text class="d" x="72" y="920">A dead machine cannot report its own death. Its heartbeats just stop and the board shows an old timestamp.</text>
 <text class="d" x="72" y="937">Everything else still looks normal.</text>
 <rect class="inner" x="72" y="956" width="330" height="76" rx="4"/>
@@ -213,8 +213,8 @@
 <circle class="circ" cx="40" cy="1070" r="15"/>
 <text class="num" x="40" y="1075" text-anchor="middle">5</text>
 <text class="h" x="72" y="1075">Controller</text>
-<rect class="tag" x="851" y="1058" width="69" height="22" rx="11" stroke-dasharray="4 3"/>
-<text class="tagt" x="885.5" y="1073" text-anchor="middle">Part B5</text>
+<rect class="tag tagb" x="796" y="1058" width="124" height="22" rx="11"/>
+<text class="tagt" x="858" y="1073" text-anchor="middle">Part B5 · built</text>
 <text class="d" x="72" y="1100">Reads the board, sees a heartbeat that is too old, and marks node-1 NotReady.</text>
 <text class="d" x="72" y="1117">Then it puts the jobs that were on node-1 back to Pending with no node.</text>
 <rect class="inner" x="72" y="1136" width="330" height="76" rx="4"/>
@@ -245,8 +245,8 @@
 <circle class="circ" cx="40" cy="1250" r="15"/>
 <text class="num" x="40" y="1255" text-anchor="middle">6</text>
 <text class="h" x="72" y="1255">Scheduler, then the agent on node-2</text>
-<rect class="tag" x="816" y="1238" width="104" height="22" rx="11" stroke-dasharray="4 3"/>
-<text class="tagt" x="868.0" y="1253" text-anchor="middle">Part B3 + B4</text>
+<rect class="tag tagb" x="730" y="1238" width="190" height="22" rx="11"/>
+<text class="tagt" x="825" y="1253" text-anchor="middle">Part B3 + B4 + B5 · built</text>
 <text class="d" x="72" y="1280">The same scheduler sees a Pending job again, skips the NotReady node and picks node-2. The agent on node-2 starts it.</text>
 <text class="d" x="72" y="1297">Nothing new was built for this: the loop simply ran again.</text>
 <rect class="inner" x="72" y="1316" width="330" height="76" rx="4"/>

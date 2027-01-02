@@ -24,6 +24,12 @@
 #     says is Running on an agent that was "restarted" is reported Failed; and the
 #     scheduler and an agent together take a job from Pending all the way to
 #     Succeeded. Skipped in the same cases as the scheduler part.
+#   - the real mo-controller program: two agents, a scheduler and a controller are
+#     started, a job starts running on one agent, and that agent is killed. The node
+#     must be marked NotReady and the job must be rescued and finished by the OTHER
+#     agent. This part runs last, on a clean board, and is skipped (with a message) if
+#     the board holds any node of yours or any unfinished job of yours, because a
+#     controller would mark your silent nodes NotReady and move your jobs.
 
 param(
     [string]$BaseUrl = "http://localhost:8000"
@@ -162,9 +168,25 @@ $agRunLost   = New-BodyFile "ag-run-lost.json"   '{"phase":"Running","node":"smo
 $chainNode   = New-BodyFile "chain-node.json"    '{"name":"smoke-node-chain","spec":{"gpus":41}}'
 $chainJob    = New-BodyFile "chain-job.json"     '{"name":"smoke-chain-job","spec":{"image":"pytorch","gpus":41,"priority":5}}'
 
+# Body for the controller check: a job that needs 43 GPUs, so only our own two agents (each
+# with 43 GPUs) can take it.
+$ctlJob = New-BodyFile "ctl-job.json" '{"name":"smoke-ctl-job","spec":{"image":"pytorch","gpus":43,"priority":5}}'
+
+# Everything this script can create. Remove-SmokeThings deletes all of it (a name that is not
+# there is simply a 404, which is fine).
+$smokeNodes = "smoke-node-a", "smoke-node-b", "smoke-node-cpu", "smoke-node-ver", "smoke-node-sched",
+              "smoke-agent-ok", "smoke-agent-fail", "smoke-agent-restart", "smoke-node-chain",
+              "smoke-ctl-1", "smoke-ctl-2"
+$smokeJobs  = "smoke-job", "smoke-ver-job", "smoke-rules-job", "smoke-sched-job", "smoke-sched-big",
+              "smoke-agent-job-ok", "smoke-agent-job-fail", "smoke-agent-job-lost", "smoke-chain-job",
+              "smoke-ctl-job"
+function Remove-SmokeThings {
+    foreach ($n in $smokeNodes) { Send "DELETE" "/nodes/$n" $null | Out-Null }
+    foreach ($j in $smokeJobs)  { Send "DELETE" "/jobs/$j" $null | Out-Null }
+}
+
 # Remove leftovers from an earlier run that was interrupted.
-foreach ($n in "smoke-node-a", "smoke-node-b", "smoke-node-cpu", "smoke-node-ver", "smoke-node-sched", "smoke-agent-ok", "smoke-agent-fail", "smoke-agent-restart", "smoke-node-chain") { Send "DELETE" "/nodes/$n" $null | Out-Null }
-foreach ($j in "smoke-job", "smoke-ver-job", "smoke-rules-job", "smoke-sched-job", "smoke-sched-big", "smoke-agent-job-ok", "smoke-agent-job-fail", "smoke-agent-job-lost", "smoke-chain-job") { Send "DELETE" "/jobs/$j" $null | Out-Null }
+Remove-SmokeThings
 
 # Read a whole text file. A file that is missing or EMPTY gives "" (and not $null, which
 # would break a later .Trim()): a program that printed nothing is a normal case.
@@ -438,7 +460,7 @@ if (-not $goCmd) {
             -RedirectStandardOutput $outFile -RedirectStandardError $errFile `
             -ArgumentList @("--name", $name, "--gpus", "$gpus", "--server", $BaseUrl,
                             "--interval", "500ms", "--job-interval", "200ms",
-                            "--job-duration", "2s", "--fail-rate", "$failRate", "--seed", "1")
+                            "--job-duration", "3s", "--fail-rate", "$failRate", "--seed", "1")
     }
 
     if ($builtAgent) {
@@ -447,13 +469,9 @@ if (-not $goCmd) {
         $rsOut   = Join-Path $tmp "agent-rs-out.txt";   $rsErr   = Join-Path $tmp "agent-rs-err.txt"
         $procs = @()
         try {
-            # Two jobs handed to two agent nodes, and a job that a "restarted" agent will find.
-            Check "create a job for the agent that always succeeds"        (Send "POST" "/jobs" $agJobOk) 201 '"phase":"Pending"'
-            Check "  hand it to that agent's node (as the scheduler would)" (Send "PUT" "/jobs/smoke-agent-job-ok/status" $agSchedOk) 200 '"version":2}'
-            Check "create a job for the agent that always fails"           (Send "POST" "/jobs" $agJobFail) 201 '"phase":"Pending"'
-            Check "  hand it to that agent's node"                          (Send "PUT" "/jobs/smoke-agent-job-fail/status" $agSchedFail) 200 '"version":2}'
             # The restart case: the board says Running on a node whose agent has not started yet,
-            # so when it starts it knows nothing about the job.
+            # so when it starts it knows nothing about the job. This job has to be on the board
+            # BEFORE that agent starts.
             Check "create a job that the board says is Running on a node with no agent yet" (Send "POST" "/jobs" $agJobLost) 201 '"version":1}'
             Check "  Pending -> Scheduled"                                  (Send "PUT" "/jobs/smoke-agent-job-lost/status" $agSchedLost) 200 '"version":2}'
             Check "  Scheduled -> Running"                                  (Send "PUT" "/jobs/smoke-agent-job-lost/status" $agRunLost) 200 '"version":3}'
@@ -462,11 +480,24 @@ if (-not $goCmd) {
             $procs += Start-Agent "smoke-agent-fail"    1 1 $failOut $failErr
             $procs += Start-Agent "smoke-agent-restart" 1 0 $rsOut $rsErr
 
+            # Wait until the agents are up BEFORE handing out the other two jobs. Starting a
+            # program can take a while on a busy machine, and a job that is handed out first
+            # could be finished before we ever look at it.
+            $okReady = Wait-For "/nodes/smoke-agent-ok" '"phase":"Ready"' 20
+            Check "the agents registered their nodes, and they are Ready"  $okReady 200 '"phase":"Ready"'
+            Check "  the second one too"                                    (Wait-For "/nodes/smoke-agent-fail" '"phase":"Ready"' 20) 200 '"phase":"Ready"'
+
+            # Two jobs handed to two agent nodes, the way the scheduler would.
+            Check "create a job for the agent that always succeeds"        (Send "POST" "/jobs" $agJobOk) 201 '"phase":"Pending"'
+            Check "  hand it to that agent's node (as the scheduler would)" (Send "PUT" "/jobs/smoke-agent-job-ok/status" $agSchedOk) 200 '"version":2}'
+            Check "create a job for the agent that always fails"           (Send "POST" "/jobs" $agJobFail) 201 '"phase":"Pending"'
+            Check "  hand it to that agent's node"                          (Send "PUT" "/jobs/smoke-agent-job-fail/status" $agSchedFail) 200 '"version":2}'
+
             # The job that should succeed: Scheduled -> Running -> Succeeded, by itself.
             $running = Wait-For "/jobs/smoke-agent-job-ok" '"phase":"Running"' 10
             Check "the agent claims its job: Running, version 3"            $running 200 '"version":3}'
             $done = Wait-For "/jobs/smoke-agent-job-ok" '"phase":"Succeeded"' 15
-            Check "  about 2 seconds later it is Succeeded, version 4"      $done 200 '"version":4}'
+            Check "  a few seconds later it is Succeeded, version 4"        $done 200 '"version":4}'
             Check "  and it still names its node"                           (Send "GET" "/jobs/smoke-agent-job-ok" $null) 200 '"node":"smoke-agent-ok"'
 
             # The job that should fail.
@@ -478,8 +509,7 @@ if (-not $goCmd) {
             Check "a job the board says is Running here, but the agent knows nothing about, is reported Failed" $lost 200 '"version":4}'
 
             # The node itself: registered by the agent, and heartbeating the whole time.
-            Check "the agent registered its node, and it is Ready"          (Send "GET" "/nodes/smoke-agent-ok" $null) 200 '"phase":"Ready"'
-            Check "  heartbeats kept flowing while the job ran (the node's version moved on)" (Send "GET" "/nodes/smoke-agent-ok" $null) 200 '"lastHeartbeat"' '"version":1}'
+            Check "heartbeats kept flowing while the job ran (the node's version moved on)" (Send "GET" "/nodes/smoke-agent-ok" $null) 200 '"lastHeartbeat"' '"version":1}'
         } finally {
             foreach ($p in $procs) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
         }
@@ -525,9 +555,132 @@ Write-Host "Jobs: delete" -ForegroundColor Cyan
 Check "DELETE /jobs/smoke-job -> 204"                       (Send "DELETE" "/jobs/smoke-job" $null) 204
 Check "DELETE /jobs/smoke-job (again) -> 404"               (Send "DELETE" "/jobs/smoke-job" $null) 404 "job not found"
 
+# --- The controller, for real ------------------------------------------------
+# The controller watches the heartbeats. A node that has been silent for too long is marked
+# NotReady, and the jobs it held are sent back to Pending, so the scheduler can give them to
+# a healthy node. This is the payoff: two real agents, a real scheduler and a real
+# controller, and we pull the plug on the agent that is running a job.
+#
+# It runs last, on a clean board: the controller and the scheduler would otherwise act on
+# the leftovers of the checks above.
+Write-Host ""
+Write-Host "Controller (the real mo-controller program)" -ForegroundColor Cyan
+
+if (-not $goCmd) {
+    Write-Host "SKIP  Go is not installed, so the controller cannot be built" -ForegroundColor Yellow
+} else {
+    Remove-SmokeThings   # a clean stage: only our own nodes and jobs may be on the board
+
+    # The controller marks ANY silent node NotReady and the scheduler moves waiting jobs, so
+    # never do this on a board that holds anything of yours.
+    $nodeReply = Send "GET" "/nodes" $null
+    $jobReply  = Send "GET" "/jobs" $null
+    $yourNodes = @()
+    $yourJobs  = @()
+    if ($nodeReply.Body) {
+        $yourNodes = @(($nodeReply.Body | ConvertFrom-Json) | Where-Object { $_.name -notlike "smoke-*" })
+    }
+    if ($jobReply.Body) {
+        $yourJobs = @(($jobReply.Body | ConvertFrom-Json) | Where-Object {
+            $_.name -notlike "smoke-*" -and $_.status.phase -in @("Pending", "Scheduled", "Running")
+        })
+    }
+
+    if ($yourNodes.Count -gt 0 -or $yourJobs.Count -gt 0) {
+        Write-Host ("SKIP  the board holds " + $yourNodes.Count + " node(s) and " + $yourJobs.Count + " unfinished job(s) of your own; a controller would mark your silent nodes NotReady and move your jobs") -ForegroundColor Yellow
+    } else {
+        $repoRoot = Split-Path -Parent $PSScriptRoot
+
+        # Build a program into the temp folder, unless an earlier check already did.
+        function Get-Exe($name) {
+            $exe = Join-Path $tmp ("$name.exe")
+            if (-not (Test-Path $exe)) {
+                Push-Location $repoRoot
+                & go build -o $exe "./cmd/$name"
+                Pop-Location
+            }
+            if (Test-Path $exe) { return $exe }
+            return $null
+        }
+        $ctlExe = Get-Exe "mo-controller"
+        $agExe  = Get-Exe "mo-agent"
+        $schExe = Get-Exe "mo-scheduler"
+        Assert "go build ./cmd/mo-controller" ($null -ne $ctlExe)
+
+        if ($ctlExe -and $agExe -and $schExe) {
+            # One agent with short clocks and 43 GPUs. Its jobs take 5 seconds and always succeed.
+            function Start-CtlAgent($name, $outFile, $errFile) {
+                return Start-Process -FilePath $agExe -PassThru -WindowStyle Hidden `
+                    -RedirectStandardOutput $outFile -RedirectStandardError $errFile `
+                    -ArgumentList @("--name", $name, "--gpus", "43", "--server", $BaseUrl,
+                                    "--interval", "500ms", "--job-interval", "200ms",
+                                    "--job-duration", "5s", "--fail-rate", "0", "--seed", "1")
+            }
+
+            $ctlOut = Join-Path $tmp "controller-out.txt"; $ctlErr = Join-Path $tmp "controller-err.txt"
+            $procs = @()
+            $agentProc = @{}
+            $victim = ""
+            $other = ""
+            try {
+                # The scheduler gives waiting jobs a node. The controller waits for 4 seconds of
+                # silence (four times the agents' heartbeat) before it calls a node dead.
+                $procs += Start-Process -FilePath $schExe -PassThru -WindowStyle Hidden `
+                    -RedirectStandardOutput (Join-Path $tmp "ctl-sched-out.txt") -RedirectStandardError (Join-Path $tmp "ctl-sched-err.txt") `
+                    -ArgumentList @("--server", $BaseUrl, "--interval", "300ms")
+                $procs += Start-Process -FilePath $ctlExe -PassThru -WindowStyle Hidden `
+                    -RedirectStandardOutput $ctlOut -RedirectStandardError $ctlErr `
+                    -ArgumentList @("--server", $BaseUrl, "--interval", "300ms", "--node-timeout", "4s")
+                foreach ($name in "smoke-ctl-1", "smoke-ctl-2") {
+                    $p = Start-CtlAgent $name (Join-Path $tmp "$name-out.txt") (Join-Path $tmp "$name-err.txt")
+                    $agentProc[$name] = $p
+                    $procs += $p
+                }
+
+                $ready = Wait-For "/nodes/smoke-ctl-2" '"phase":"Ready"' 10
+                Check "both agents registered their nodes, and they are Ready"  $ready 200 '"phase":"Ready"'
+                Check "  the other one too"                                      (Send "GET" "/nodes/smoke-ctl-1" $null) 200 '"phase":"Ready"'
+
+                # A job that needs 43 GPUs. Whichever agent gets it runs it (for 5 seconds).
+                Check "create a job that needs 43 GPUs"                          (Send "POST" "/jobs" $ctlJob) 201 '"version":1}'
+                $running = Wait-For "/jobs/smoke-ctl-job" '"phase":"Running"' 15
+                Check "the scheduler and an agent start it: Running"             $running 200 '"phase":"Running"'
+                $victim = [string](($running.Body | ConvertFrom-Json).status.node)
+                Assert "  it is running on one of the two agents"                ($victim -eq "smoke-ctl-1" -or $victim -eq "smoke-ctl-2")
+                if ($victim -eq "smoke-ctl-1") { $other = "smoke-ctl-2" } else { $other = "smoke-ctl-1" }
+
+                # Pull the plug on the machine that is running the job.
+                if ($agentProc.ContainsKey($victim)) { Stop-Process -Id $agentProc[$victim].Id -Force -ErrorAction SilentlyContinue }
+
+                # The controller notices the silence and marks the node NotReady...
+                $dead = Wait-For "/nodes/$victim" '"phase":"NotReady"' 20
+                Check "the controller marks the silent node NotReady"            $dead 200 '"phase":"NotReady"'
+
+                # ...takes the job back, the scheduler gives it to the other agent, and it finishes there.
+                $done = Wait-For "/jobs/smoke-ctl-job" '"phase":"Succeeded"' 30
+                Check "the job was rescued and finished: Succeeded"              $done 200 '"phase":"Succeeded"'
+                Check "  on the OTHER agent"                                     $done 200 ('"node":"' + $other + '"')
+                Check "  after seven changes (version 7): scheduled, running, sent back, scheduled, running, succeeded" $done 200 '"version":7}'
+                Check "the node that kept waving is still Ready"                 (Send "GET" "/nodes/$other" $null) 200 '"phase":"Ready"'
+                Check "the silent node stays NotReady"                           (Send "GET" "/nodes/$victim" $null) 200 '"phase":"NotReady"'
+            } finally {
+                foreach ($p in $procs) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
+            }
+            Start-Sleep -Milliseconds 300
+
+            # What the controller said.
+            $ctlText = Read-Text $ctlOut
+            $ctlWarn = Read-Text $ctlErr
+            Assert "the controller printed that it marked the dead node NotReady"  ($victim -ne "" -and $ctlText.Contains("marked node $victim NotReady"))
+            Assert "  and that it sent the job back to Pending"                    ($ctlText.Contains('sent job "smoke-ctl-job" back to Pending'))
+            Assert "it never touched the healthy node"                             ($other -ne "" -and -not $ctlText.Contains("marked node $other"))
+            Assert "it printed no refused or failed update"                        (-not $ctlWarn.Contains("refused") -and -not $ctlWarn.Contains("cannot update"))
+        }
+    }
+}
+
 # --- Clean up what is left ---------------------------------------------------
-foreach ($n in "smoke-node-b", "smoke-node-cpu", "smoke-node-ver", "smoke-node-sched", "smoke-agent-ok", "smoke-agent-fail", "smoke-agent-restart", "smoke-node-chain") { Send "DELETE" "/nodes/$n" $null | Out-Null }
-foreach ($j in "smoke-ver-job", "smoke-rules-job", "smoke-sched-job", "smoke-sched-big", "smoke-agent-job-ok", "smoke-agent-job-fail", "smoke-agent-job-lost", "smoke-chain-job") { Send "DELETE" "/jobs/$j" $null | Out-Null }
+Remove-SmokeThings
 Remove-Item -Recurse -Force $tmp
 
 # --- Result ------------------------------------------------------------------

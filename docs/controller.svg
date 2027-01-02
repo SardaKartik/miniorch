@@ -1,0 +1,157 @@
+<svg xmlns="http://www.w3.org/2000/svg" xml:space="preserve" width="940" height="950" viewBox="0 0 940 950" role="img" aria-labelledby="t d">
+<title id="t">MiniOrch: inside the controller</title>
+<desc id="d">The controller is the manager. Its brain, Decide, has two pages: page 1 marks a Ready node NotReady when it has been silent for longer than the timeout or never sent a heartbeat; page 2 sends a Scheduled or Running job back to Pending when its node is NotReady or no longer on the board. Its hands read the jobs first and the nodes second (and take the server's time from the reply), ask the brain, and write each action with the version they read. If a read fails they do nothing that round. A rescue takes two rounds: the node is marked first, then its job is sent back, the scheduler gives it to a healthy node, and that node's agent runs it.</desc>
+<style>
+  :root {
+    --bg:#f5f7f6; --fg:#1b2420; --muted:#5a6762; --line:#c8d2cd; --card:#ffffff;
+    --accent:#0e7468; --accent-bg:#e3f1ee; --warm:#8a4b08; --warm-bg:#fbe9c9;
+    --bad:#a5321f; --bad-bg:#fbdcd5;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg:#111715; --fg:#e4ebe8; --muted:#9aa8a2; --line:#33403b; --card:#1a2321;
+      --accent:#4fd1be; --accent-bg:#16302c; --warm:#f2b862; --warm-bg:#3d2f12;
+      --bad:#ff9686; --bad-bg:#44211b;
+    }
+  }
+  .bg   { fill: var(--bg); }
+  text  { fill: var(--fg); font-family: "Segoe UI", system-ui, -apple-system, Arial, sans-serif; white-space: pre; }
+  .title{ font-size: 22px; font-weight: 600; }
+  .sub  { font-size: 13px; fill: var(--muted); }
+  .h    { font-size: 14px; font-weight: 600; }
+  .s    { font-size: 12px; }
+  .sm   { font-size: 12px; fill: var(--muted); }
+  .m    { font-family: Consolas, "Cascadia Mono", "Courier New", monospace; font-size: 12px; }
+  .bt   { font-size: 13px; font-weight: 600; fill: var(--accent); }
+  .tagt { font-family: Consolas, monospace; font-size: 11px; fill: var(--accent); }
+  .box  { fill: var(--card); stroke: var(--fg); stroke-width: 1.4; }
+  .desk { fill: var(--accent-bg); stroke: var(--accent); stroke-width: 1.4; }
+  .warn { fill: var(--warm-bg); stroke: var(--warm); stroke-width: 1.2; }
+  .dead { fill: var(--bad-bg); stroke: var(--bad); stroke-width: 1.4; }
+  .flow { stroke: var(--muted); stroke-width: 1.6; fill: none; }
+  .tag  { fill: none; stroke: var(--accent); stroke-width: 1.2; }
+  .tagb { fill: var(--accent-bg); }
+  .hlt  { fill: var(--warm); font-weight: 600; }
+  .badt { fill: var(--bad); font-weight: 600; }
+  .goodt{ fill: var(--accent); font-weight: 600; }
+</style>
+<defs><marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M1 1 L9 5 L1 9 z" fill="#5a6762"/></marker></defs>
+<rect class="bg" width="940" height="950"/>
+
+<text class="title" x="20" y="34">MiniOrch: inside the controller</text>
+<text class="sub" x="20" y="54">The manager. It notices a machine that stopped waving, marks it NotReady, and takes its jobs back for the scheduler to hand out again.</text>
+
+<rect class="desk" x="20" y="74" width="900" height="54" rx="6"/>
+<text class="bt" x="470" y="97" text-anchor="middle">mo-server + the board</text>
+<text class="s" x="470" y="116" text-anchor="middle">each heartbeat stamps the node's last-seen time with the SERVER's clock, and every reply carries that clock in its Date header</text>
+
+<line class="flow" x1="230" y1="150" x2="230" y2="130" marker-start="url(#arr)" marker-end="url(#arr)"/>
+
+<!-- hands -->
+<rect class="box" x="20" y="150" width="420" height="310" rx="6"/>
+<text class="h" x="36" y="174">HANDS · cmd/mo-controller</text>
+<rect class="tag tagb" x="364" y="158" width="60" height="22" rx="11"/>
+<text class="tagt" x="394" y="173" text-anchor="middle">built</text>
+<text class="sm" x="36" y="198">Every 2 seconds. It remembers nothing between rounds.</text>
+<text class="s" x="36" y="222">1  GET /jobs                        (the jobs first)</text>
+<text class="s" x="36" y="240">2  GET /nodes                       (and the server's time)</text>
+<text class="s" x="36" y="258">3  ask the brain what to do</text>
+<text class="s" x="36" y="276">4  carry each action out, with the version it read:</text>
+<text class="m" x="36" y="300">   MarkNotReady   PUT /nodes/&lt;name&gt;/status  NotReady</text>
+<text class="m" x="36" y="320">   SendBack       PUT /jobs/&lt;name&gt;/status   Pending</text>
+<text class="s" x="36" y="348">      200  done, print what happened</text>
+<text class="s" x="36" y="366">      409  it changed since I looked: skip, look again next round</text>
+<text class="s" x="36" y="384">      404  already gone: skip</text>
+<text class="s" x="36" y="402">      422  my request was wrong (a bug): warn, never retry</text>
+<text class="s" x="36" y="420">      anything else: warn, and try again next round</text>
+<text class="sm" x="36" y="446">Flags: --interval 2s  --node-timeout 20s  --server</text>
+
+<line class="flow" x1="442" y1="300" x2="498" y2="300" marker-start="url(#arr)" marker-end="url(#arr)"/>
+
+<!-- brain -->
+<rect class="desk" x="500" y="150" width="420" height="310" rx="6"/>
+<text class="bt" x="516" y="174">BRAIN · internal/controller</text>
+<rect class="tag tagb" x="844" y="158" width="60" height="22" rx="11"/>
+<text class="tagt" x="874" y="173" text-anchor="middle">built</text>
+<text class="m" x="516" y="200">Decide(now, timeout, nodes, jobs) → []Action</text>
+<text class="s hlt" x="516" y="232">page 1   silent nodes</text>
+<text class="s" x="516" y="250">   a Ready node whose last heartbeat is older than the</text>
+<text class="s" x="516" y="266">   timeout (or that never sent one)  →  MarkNotReady</text>
+<text class="s hlt" x="516" y="296">page 2   the jobs of dead nodes</text>
+<text class="s" x="516" y="314">   a Scheduled or Running job whose node is NotReady,</text>
+<text class="s" x="516" y="330">   or is not on the board at all  →  SendBack</text>
+<text class="s" x="516" y="360">Pending, Succeeded and Failed jobs are never touched.</text>
+<text class="s" x="516" y="390">A job waits ONE round. Page 2 acts only on nodes the</text>
+<text class="s" x="516" y="406">board already says are NotReady, never on one that was</text>
+<text class="s" x="516" y="422">marked in this same round.</text>
+<text class="sm" x="516" y="446">A plain function: no network, and the time is passed in.</text>
+
+<!-- safety rules -->
+<rect class="warn" x="20" y="480" width="900" height="140" rx="6"/>
+<text class="s hlt" x="36" y="504">RULE 1 · read the JOBS before the NODES</text>
+<text class="s" x="36" y="526">A machine can register and be given a job a moment later.</text>
+<text class="s" x="36" y="544">If we read the nodes first, that job could appear in our list</text>
+<text class="s" x="36" y="562">while the machine is missing from our older list of nodes, and</text>
+<text class="s" x="36" y="580">we would wrongly send the job back. Reading the nodes second</text>
+<text class="s" x="36" y="598">means a node a job points at was already there.</text>
+<text class="s hlt" x="486" y="504">RULE 2 · if a read fails, do nothing this round</text>
+<text class="s" x="486" y="526">Carrying on with an empty list would make every node look</text>
+<text class="s" x="486" y="544">deleted, and every job would be sent back. One hiccup must</text>
+<text class="s" x="486" y="562">never cause that.</text>
+<text class="sm" x="486" y="598">Brain in, actions out: the hands never decide anything.</text>
+
+<!-- the story -->
+<text class="h" x="20" y="652">The rescue, round by round: node-1 dies while it runs job A</text>
+
+<rect class="box" x="20" y="670" width="160" height="140" rx="6"/>
+<text class="h" x="34" y="692">node-1</text>
+<text class="sm" x="34" y="710">stops waving</text>
+<text class="s" x="34" y="738">node-1: silent</text>
+<text class="s" x="34" y="756">A: Running on node-1</text>
+<text class="sm" x="34" y="786">nobody knows yet</text>
+
+<line class="flow" x1="182" y1="740" x2="203" y2="740" marker-end="url(#arr)"/>
+
+<rect class="box" x="205" y="670" width="160" height="140" rx="6"/>
+<text class="h" x="219" y="692">controller</text>
+<text class="sm" x="219" y="710">page 1 · 20s later</text>
+<text class="s badt" x="219" y="738">node-1: NotReady</text>
+<text class="s" x="219" y="756">A: still on node-1</text>
+<text class="sm" x="219" y="786">the job waits</text>
+
+<line class="flow" x1="367" y1="740" x2="388" y2="740" marker-end="url(#arr)"/>
+
+<rect class="box" x="390" y="670" width="160" height="140" rx="6"/>
+<text class="h" x="404" y="692">controller</text>
+<text class="sm" x="404" y="710">page 2 · next round</text>
+<text class="s hlt" x="404" y="738">A: Pending</text>
+<text class="s" x="404" y="756">no node (version 4)</text>
+<text class="sm" x="404" y="786">back in the pile</text>
+
+<line class="flow" x1="552" y1="740" x2="573" y2="740" marker-end="url(#arr)"/>
+
+<rect class="box" x="575" y="670" width="160" height="140" rx="6"/>
+<text class="h" x="589" y="692">scheduler</text>
+<text class="sm" x="589" y="710">skips the dead node</text>
+<text class="s" x="589" y="738">A: Scheduled on</text>
+<text class="s" x="589" y="756">node-2 (version 5)</text>
+<text class="sm" x="589" y="786">a healthy machine</text>
+
+<line class="flow" x1="737" y1="740" x2="758" y2="740" marker-end="url(#arr)"/>
+
+<rect class="desk" x="760" y="670" width="160" height="140" rx="6"/>
+<text class="h" x="774" y="692">agent on node-2</text>
+<text class="sm" x="774" y="710">claims and runs it</text>
+<text class="s goodt" x="774" y="738">A: Running (v6)</text>
+<text class="s goodt" x="774" y="756">then Succeeded (v7)</text>
+<text class="sm" x="774" y="786">rescued</text>
+
+<!-- why one round -->
+<rect class="warn" x="20" y="830" width="900" height="66" rx="6"/>
+<text class="s hlt" x="36" y="852">Why the job waits one round</text>
+<text class="s" x="36" y="872">The scheduler must never see a dead node that still looks Ready. And if the mark is refused (a heartbeat arrived at the last</text>
+<text class="s" x="36" y="888">second, so 409), the node stays Ready and its jobs stay exactly where they are.</text>
+
+<text class="sm" x="20" y="924">A node that starts waving again becomes Ready by itself (the server does that on every heartbeat), so the controller has nothing to undo.</text>
+<text class="sm" x="20" y="942">A cut-off node can look dead while still running its job, so a job may run on two machines for a while: the versions keep the results from clashing.</text>
+</svg>
